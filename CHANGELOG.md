@@ -2,6 +2,55 @@
 
 What changed in each Loski release. Loski DMs you when a new one is out; `.\loski update` brings it in.
 
+## Unreleased
+
+### Added
+
+- A daily checkup: once a day Loski tries searching, playing a song (without playing it out loud) and a radio, and DMs you when one of them stops working, which usually means Spotify changed something. `loski selftest` checks playing a song too.
+- Links from YouTube, Apple Music, Deezer, SoundCloud and TikTok, in `/play`, `/radio`, `/request`, `/lyrics` and the right-click entries. Loski finds the song on Spotify and plays it, or shows what's close when it isn't sure.
+- Scenes: `/scene save` keeps a playlist, a sound and a volume under one name, like "Gaming", and one button starts it, from `/scene list` or the panel's More menu.
+- Five new sounds in `/filter`: lo-fi, vaporwave, underwater, phone and concert hall.
+- An automatic crossfade, in `/settings`: short after a song that stops dead, long when a song fades out, starting as it begins to.
+- `/profile`: how long you've listened with Loski as a picture, with badges for hours, songs, days in a row, artists, a song on repeat and time together, and how far the next one is. Everyone in the server can see their own; only you can look up someone else's.
+- A weekly leaderboard: last week's top listeners, songs and artists, in a channel you pick in `/settings` → Friends, every Monday morning. It's off until you pick one, and nobody gets a ping. `/leaderboard` shows the week so far, or last week's.
+- `/stats` for any days you like: `from:Dec 1 to:Dec 14`, or other months and years from the menu on the card.
+- Voice commands: questions about the music. "Loski, who sings this?", "what album is this?", "what year is this from?", "how long is left?", "what's next?", "what was the last song?", "who added this?", "how many times have I heard this?" and "how many songs are in the queue?".
+- Voice commands: "Loski, something like Numb" (or "play songs like Queen") plays songs similar to it, and "unlike" takes your like back.
+- Talking back: seven new voices that run on any processor, no graphics card needed. They're Kokoro's, far more natural than the simpler ones and clean, and they know how to say names no dictionary has. **Heart** is the one to try first, under **Talking back** in `/voice`.
+- Installing with one command, on Windows, Linux and macOS: it gets Loski's files, starts it and opens the setup page, with no git and no administrator rights. `loski update` keeps those files up to date too. The commands are in the README.
+- `FAQ.md`: the common problems and how to fix them, from Docker that isn't running to a Spotify login that's refused.
+- Loski notices when the computer's clock runs too fast or too slow, which makes the music speed up and slow down, and tells you in a DM and in `/status`. INSTALLATION.md says how to fix it.
+- `loski rollback`: back to the version before the last update, and again to undo it. `loski rollback 3.0.0` goes to that release.
+- Loski restarts by itself when it gets stuck, and Docker shows whether it's healthy (`docker ps`, `loski status`).
+- A release button for whoever runs the repository: **Actions → Release → Run workflow** tags `main` and publishes the version in `Cargo.toml`, with no git commands.
+
+### Changed
+
+- Voice commands come through much better over music and with someone else talking nearby. Silero, a small voice detector that's now part of Loski, tells speech from everything else, and someone further from the microphone is left out of what you say. On the bench, 97% of commands come through with music 5 dB under the voice, up from 82%, and 82% with someone else talking, up from 45%.
+- Voice commands pick the speech model that suits the computer, **Accurate** or **Quick**, when they're turned on. You can still pick one yourself in `/voice`.
+- The speech model is only in memory (about 130 MB) while someone Loski listens to is in its call, and so is the voice for talking back.
+- The graphics-card voice gives the card back. It loads when someone Loski listens to is in its call, leaves the card when nobody has talked to Loski for five minutes, and ends altogether when the call is empty. While it's loaded it takes 3.3 GB of graphics memory, down from 6.1 GB. `loski build` brings this in.
+- The usual replies for talking back are kept in `data/voices/lines`, so they're no longer made again at every start.
+- Piper, the program behind the simpler voices, is downloaded when you pick one of them, so it's no longer part of Loski's image.
+- Building Loski yourself needs Rust 1.92 or newer.
+- `/stats` compares with the stretch before: ↑ and ↓ for listening time, plays, songs and artists, and how far each top song and artist moved, on the picture too. This year so far goes against as much of last year.
+- Fewer commands. `/skipto 5` is now `/skip to:5`, `/dedupe` is `/clear repeats:True` (or the button on the queue card), `/follow` is `/join follow:True`, and `/crossfade` and `/normalize` are in `/settings`, so crossfade is yours alone to change now, not co-DJs'. `/help` finds them by their old names.
+- Songs friends play while you're not in the call don't count in your `/stats`, recaps and milestones anymore (from this version on).
+- A new picture and banner for Loski: an L with sound leaving its corner. A picture or banner you chose yourself stays.
+- `/liked` plays your Liked Songs in order, the newest first. `shuffle:True` mixes them up as before.
+- Songs you ask for start right away when only 24/7's own radio is playing, instead of waiting behind it.
+- Radios, 24/7's too, leave out songs you keep skipping.
+- Shuffle plays songs from the last hour last, and works the same in `/liked`, `/playlist` and `/mix load`.
+- `/play` suggests songs you've played before first, with how often you did.
+- `loski update` downloads the new version while the music plays, then waits until nobody's in Loski's call before restarting it. `loski update now` doesn't wait.
+- Dependabot keeps the crates, the Rust image and GitHub's actions up to date with weekly pull requests, and the checks build with the Dockerfile's Rust.
+
+### Fixed
+
+- "Loski, what's next?" skipped the song.
+- "Loski, like" said twice took your like back. It stays now, and the panel's ♥ count follows at once.
+- With the graphics-card voice turned on, the launchers could take the voice's image for Loski's when checking whether Loski was downloaded yet.
+
 ## 3.0.0 (2026-10-29)
 
 ### Added

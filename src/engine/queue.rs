@@ -1,5 +1,6 @@
 use std::{
-    collections::HashMap,
+    borrow::Borrow,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -197,13 +198,20 @@ impl Queue {
         removed
     }
 
-    /// Shuffles what's coming up, then spreads out songs by the same
-    /// artist so they don't play back to back.
-    pub fn shuffle_upcoming(&mut self) -> usize {
+    /// Shuffles what's coming up (see `smart_shuffle`).
+    pub fn shuffle_upcoming(&mut self, recent: &HashSet<SpotifyId>) -> usize {
         let start = self.upcoming_start().min(self.items.len());
-        self.items[start..].shuffle(&mut rand::rng());
-        spread_artists(&mut self.items[start..]);
-        self.items.len() - start
+        let (played, upcoming) = self.items.split_at_mut(start);
+        smart_shuffle(upcoming, recent, played.last().map(|t| &**t));
+        upcoming.len()
+    }
+
+    /// Takes out what 24/7 lined up by itself.
+    pub fn drop_filler(&mut self) {
+        let start = self.upcoming_start().min(self.items.len());
+        let upcoming = self.items.split_off(start);
+        self.items
+            .extend(upcoming.into_iter().filter(|t| !t.is_filler()));
     }
 
     /// Remembers what's coming up, so the next change can be undone.
@@ -257,18 +265,40 @@ fn lead_artist(track: &TrackInfo) -> String {
         .unwrap_or_default()
 }
 
+/// Shuffles `songs` the way you'd want it: the ones in `recent` go last, and
+/// songs by the same artist don't play back to back. `before` is the song
+/// they come after.
+pub fn smart_shuffle<T: Borrow<TrackInfo> + Clone>(
+    songs: &mut [T],
+    recent: &HashSet<SpotifyId>,
+    before: Option<&TrackInfo>,
+) {
+    songs.shuffle(&mut rand::rng());
+    // A stable sort: both parts stay shuffled.
+    songs.sort_by_key(|t| recent.contains(&t.borrow().id));
+    let fresh = songs.partition_point(|t| !recent.contains(&t.borrow().id));
+    let (fresh, heard) = songs.split_at_mut(fresh);
+    let last = spread_artists(fresh, before.map(lead_artist));
+    spread_artists(heard, last);
+}
+
 /// Reorders shuffled songs so the same artist doesn't play twice in a row,
 /// wherever the rest of the list allows it. Each slot takes the next song
 /// (in shuffled order) by someone other than the last artist, unless an
 /// artist has so many songs left that they have to go now to fit at all.
-fn spread_artists(songs: &mut [Arc<TrackInfo>]) {
-    let mut left: Vec<(String, Arc<TrackInfo>)> =
-        songs.iter().map(|t| (lead_artist(t), t.clone())).collect();
+/// `last` is the artist before the first song; the last song's comes back.
+fn spread_artists<T: Borrow<TrackInfo> + Clone>(
+    songs: &mut [T],
+    mut last: Option<String>,
+) -> Option<String> {
+    let mut left: Vec<(String, T)> = songs
+        .iter()
+        .map(|t| (lead_artist(t.borrow()), t.clone()))
+        .collect();
     let mut counts: HashMap<String, usize> = HashMap::new();
     for (artist, _) in &left {
         *counts.entry(artist.clone()).or_default() += 1;
     }
-    let mut last: Option<String> = None;
     for slot in songs.iter_mut() {
         let remaining = left.len();
         let urgent = counts
@@ -287,6 +317,7 @@ fn spread_artists(songs: &mut [Arc<TrackInfo>]) {
         *slot = song;
         last = Some(artist);
     }
+    last
 }
 
 #[cfg(test)]
@@ -393,15 +424,48 @@ mod tests {
                 .map(|n| by(n, ["A", "A", "A", "B", "B", "C"][n as usize % 6]))
                 .collect();
             q.add(songs, false);
-            assert_eq!(q.shuffle_upcoming(), 12);
+            assert_eq!(q.shuffle_upcoming(&HashSet::new()), 12);
             let artists: Vec<String> = q.upcoming().iter().map(|t| lead_artist(t)).collect();
             let repeats = artists.windows(2).filter(|w| w[0] == w[1]).count();
             assert_eq!(repeats, 0, "{artists:?}");
         }
         // When one artist is most of the queue, the rest still spreads them.
         let mut songs: Vec<_> = (0..5).map(|n| by(n, "A")).chain([by(9, "B")]).collect();
-        spread_artists(&mut songs);
+        spread_artists(&mut songs, None);
         assert_eq!(lead_artist(&songs[1]), "b");
+        // The song before counts too.
+        let mut songs = vec![by(1, "A"), by(2, "B")];
+        spread_artists(&mut songs, Some("a".into()));
+        assert_eq!(lead_artist(&songs[0]), "b");
+    }
+
+    #[test]
+    fn shuffle_leaves_what_you_just_heard_for_last() {
+        let recent: HashSet<SpotifyId> = [track(3).id, track(5).id].into();
+        for _ in 0..20 {
+            let mut q = Queue::default();
+            q.add((0..8).map(track).collect(), false);
+            q.shuffle_upcoming(&recent);
+            let mut last = titles(&q).split_off(6);
+            last.sort();
+            assert_eq!(last, ["t3", "t5"]);
+        }
+    }
+
+    #[test]
+    fn what_24_7_lined_up_makes_way() {
+        let filler = |n| {
+            Arc::new(TrackInfo {
+                from: Some(crate::track::KEEPING_GOING.into()),
+                ..(*track(n)).clone()
+            })
+        };
+        let mut q = Queue::default();
+        q.add(vec![filler(1), filler(2), track(3), filler(4)], false);
+        q.set_current(0);
+        q.drop_filler();
+        assert_eq!(titles(&q), ["t3"]);
+        assert_eq!(q.current().unwrap().title, "t1");
     }
 
     #[test]
@@ -417,7 +481,7 @@ mod tests {
         assert!(q.undo(id).is_err());
 
         let id = q.save_undo();
-        q.shuffle_upcoming();
+        q.shuffle_upcoming(&HashSet::new());
         q.set_current(1);
         assert!(q.undo(id).is_err(), "the song changed, so no undo");
         let old = q.save_undo();

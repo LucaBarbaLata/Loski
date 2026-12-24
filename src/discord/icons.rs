@@ -130,6 +130,15 @@ impl Icons {
         }
     }
 
+    /// Every icon in place, numbered from 1, for drawing cards off Discord.
+    #[cfg(test)]
+    pub fn numbered() -> Self {
+        let ids = Icon::ALL.iter().zip(1..);
+        Self {
+            ids: RwLock::new(ids.map(|(icon, n)| (*icon, Id::new(n))).collect()),
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ids.read().len() == Icon::ALL.len()
     }

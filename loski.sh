@@ -6,6 +6,9 @@
 #   ./loski.sh stop       Stop Loski (it leaves voice first)
 #   ./loski.sh restart    Restart Loski
 #   ./loski.sh update     Get the latest code and image from GitHub, then restart
+#                         once nobody's in Loski's call (update now: right away)
+#   ./loski.sh rollback   Go back to the version before the last update (rollback
+#                         3.0.0: to that release); run it again to undo
 #   ./loski.sh build      Build Loski from this folder instead, then restart
 #   ./loski.sh logs       Follow the live log (Ctrl+C to stop watching)
 #   ./loski.sh logs files Open the folder with the saved daily logs
@@ -156,7 +159,8 @@ wait_ready() {
     return 1
 }
 
-image() { compose config --images 2>/dev/null | head -n 1; }
+# Named, since with the graphics-card voice on there are two images.
+image() { compose config --images loski 2>/dev/null | head -n 1; }
 
 have_image() { docker image inspect "$(image)" >/dev/null 2>&1; }
 
@@ -168,6 +172,61 @@ update_image() {
     compose pull loski && return 0
     problem "Couldn't download it (see above), so building it from this folder instead."
     return 1
+}
+
+# Where the version before the last update is kept, for ./loski.sh rollback.
+previous_image() { printf '%s:previous' "$(image | sed 's/:[^:/]*$//')"; }
+
+# The image Loski runs now: its container's, or else the one it would start.
+current_image_id() {
+    local id
+    # A missing container still prints an empty line.
+    id="$(docker inspect -f '{{.Image}}' "$CONTAINER" 2>/dev/null)" && [ -n "$id" ] ||
+        id="$(docker image inspect -f '{{.Id}}' "$(image)" 2>/dev/null)"
+    printf '%s' "$id"
+}
+
+# Keeps the version running now, so an update can be undone.
+save_previous() {
+    local id
+    id="$(current_image_id)"
+    [ -n "$id" ] && docker tag "$id" "$(previous_image)"
+    return 0
+}
+
+# The container already runs the newest image there is here.
+up_to_date() {
+    local running latest
+    running="$(docker inspect -f '{{.Image}}' "$CONTAINER" 2>/dev/null)" || return 1
+    latest="$(docker image inspect -f '{{.Id}}' "$(image)" 2>/dev/null)" || return 1
+    [ "$running" = "$latest" ]
+}
+
+# How many people are in Loski's call, or -1 when Loski can't say (it's
+# stopped, or it's a version from before 3.1).
+listeners() {
+    local count
+    if running && count="$(docker exec "$CONTAINER" loski health listeners 2>/dev/null)" &&
+        [ "$count" -eq "$count" ] 2>/dev/null; then
+        printf '%s' "$count"
+    else
+        printf '%s' -1
+    fi
+}
+
+# Waits until nobody's in Loski's call, so an update doesn't cut the music.
+wait_empty_call() {
+    local count
+    count="$(listeners)"
+    [ "$count" -gt 0 ] || return 0
+    if [ "$count" -eq 1 ]; then
+        step "1 person is in Loski's call: the new version starts once the call is empty"
+    else
+        step "$count people are in Loski's call: the new version starts once the call is empty"
+    fi
+    done_ 'Ctrl+C stops waiting (Loski then updates the next time it starts). ./loski.sh update now goes ahead.'
+    while [ "$(listeners)" -gt 0 ]; do sleep 20; done
+    done_ 'The call is empty.'
 }
 
 start_loski() {
@@ -238,14 +297,58 @@ update)
             problem 'Could not update the code (see above). Nothing was changed.'
             exit 1
         }
+    elif [ -f .installed ]; then
+        # Put here by scripts/install.sh, without git.
+        step "Getting the latest of Loski's files"
+        sh scripts/install.sh --update || exit 1
     fi
-    build=no
-    update_image || build=yes
-    start_loski "$build" || exit 1
+    save_previous
+    # Downloaded (or built) first, while the music keeps playing.
+    if ! update_image; then
+        step 'Building Loski from this folder (a few minutes the first time)'
+        compose build loski || {
+            problem 'The build failed (see above). Loski carries on as it was.'
+            exit 1
+        }
+    fi
+    if up_to_date; then
+        done_ 'Loski is already up to date.'
+    elif [ "$option" != now ]; then
+        wait_empty_call
+    fi
+    start_loski no || exit 1
+    ;;
+
+rollback)
+    test_env && start_docker || exit 1
+    target_image="$(image)"
+    previous="$(previous_image)"
+    if [ -n "$option" ]; then
+        version="${option#v}"
+        target="$(printf '%s' "$target_image" | sed 's/:[^:/]*$//'):$version"
+        step "Downloading Loski $version"
+        docker pull "$target" || {
+            problem "Couldn't download $version (see above). The versions are at https://github.com/LucaBarbaLata/Loski/releases"
+            exit 1
+        }
+    else
+        if ! docker image inspect "$previous" >/dev/null 2>&1; then
+            problem "There's no earlier version here yet: updates keep one from now on. To go to a release, name it, like: ./loski.sh rollback 3.0.0"
+            exit 1
+        fi
+        target="$previous"
+    fi
+    # Swapped, so running it again undoes it.
+    current="$(current_image_id)"
+    docker tag "$target" "$target_image"
+    [ -n "$current" ] && docker tag "$current" "$previous"
+    start_loski no || exit 1
+    done_ 'Run ./loski.sh rollback again to undo this; ./loski.sh update brings the newest version back.'
     ;;
 
 build)
     test_env && start_docker || exit 1
+    save_previous
     start_loski yes || exit 1
     ;;
 
@@ -298,7 +401,8 @@ backup)
     [ -f .env ] && items+=(.env)
     step "Saving your history, mixes, settings and logins to $file"
     # The logs stay behind; they're only for looking back on this computer.
-    tar -czf "$file" --exclude 'data/logs' --exclude '*.tmp' "${items[@]}" || {
+    # So do the voices, which Loski downloads again.
+    tar -czf "$file" --exclude 'data/logs' --exclude 'data/voices' --exclude '*.tmp' "${items[@]}" || {
         problem 'The backup failed (see above).'
         exit 1
     }
@@ -341,12 +445,12 @@ restore)
     ;;
 
 help | -h | --help)
-    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
     ;;
 
 *)
     problem "Unknown command '$command'."
-    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
     ;;
 esac

@@ -130,6 +130,8 @@ mod tests {
             listened_ms: None,
             with: Vec::new(),
             requested_by: by,
+            without_you: false,
+            guild: None,
         };
         let history = [
             entry(10, "old", Some(1)),

@@ -1,11 +1,14 @@
 mod audio;
 mod banner;
+mod clock;
 mod color;
 mod config;
+mod dates;
 mod discord;
 mod dsp;
 mod engine;
 mod genres;
+mod health;
 mod logging;
 mod personality;
 mod picture;
@@ -16,6 +19,7 @@ mod spotify;
 mod stats;
 mod store;
 mod talk;
+mod taste;
 mod track;
 #[cfg(unix)]
 mod user;
@@ -24,6 +28,12 @@ mod util;
 use std::sync::Arc;
 
 fn main() {
+    // Docker's health check: only reads a file, so it skips everything
+    // below (it runs as root, and mustn't touch the data folder).
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("health") {
+        std::process::exit(health::command(args.next().as_deref()));
+    }
     let _ = dotenvy::dotenv();
     // Before any thread starts: in Docker, from root to Loski's own user.
     #[cfg(unix)]
@@ -45,6 +55,10 @@ async fn run() -> i32 {
     let data_dir = setup::data_dir();
     setup::load(&data_dir);
     let selftest = std::env::args().nth(1).as_deref() == Some("selftest");
+    // From the start, so Loski counts as healthy while on its setup page.
+    if !selftest {
+        health::start();
+    }
 
     // Without an owner yet, whoever DMs Loski this code becomes it.
     let owner_known = std::env::var("OWNER_ID").is_ok_and(|v| !v.trim().is_empty())

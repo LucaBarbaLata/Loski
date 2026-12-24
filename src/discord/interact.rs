@@ -13,7 +13,10 @@ use twilight_model::{
         interaction::{Interaction, InteractionType},
     },
     channel::message::{Component, MessageFlags},
-    http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
+    http::{
+        attachment::Attachment,
+        interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
+    },
     id::{
         Id,
         marker::{ChannelMarker, GuildMarker, InteractionMarker, RoleMarker, UserMarker},
@@ -181,6 +184,22 @@ impl Ix {
                     .await?;
             }
         }
+        *self.state.lock() = State::Replied;
+        Ok(())
+    }
+
+    /// Fills in the deferred reply with a card that shows `files`.
+    pub async fn reply_files(
+        &self,
+        components: Vec<Component>,
+        files: &[Attachment],
+    ) -> Result<()> {
+        self.client()
+            .update_response(&self.token)
+            .flags(cards::V2)
+            .attachments(files)
+            .components(Some(&components))
+            .await?;
         *self.state.lock() = State::Replied;
         Ok(())
     }

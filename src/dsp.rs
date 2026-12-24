@@ -1,7 +1,7 @@
 //! Sound filters applied to the mixed stream before it goes to Discord:
-//! EQ (biquads), speed changes (nightcore / slowed), 8D auto-panning and a
-//! small Freeverb-style reverb. Everything works on interleaved stereo f32
-//! at 44.1 kHz.
+//! EQ (biquads), speed changes (nightcore / slowed), 8D auto-panning, a
+//! Freeverb-style reverb, and the wobble, crackle and warmth of old tapes and
+//! records. Everything works on interleaved stereo f32 at 44.1 kHz.
 
 use std::{collections::VecDeque, f32::consts::PI};
 
@@ -17,6 +17,11 @@ pub enum Filter {
     Nightcore,
     Slowed,
     EightD,
+    LoFi,
+    Vaporwave,
+    Underwater,
+    Phone,
+    ConcertHall,
     /// "My sound": your own EQ, in decibels per band (see `EQ_BANDS`).
     Mine([i8; 5]),
 }
@@ -34,7 +39,7 @@ pub const EQ_BANDS: [(&str, f32); 5] = [
 pub const EQ_RANGE: i8 = 8;
 
 impl Filter {
-    pub const ALL: [Filter; 7] = [
+    pub const ALL: [Filter; 12] = [
         Filter::Off,
         Filter::BassBoost,
         Filter::TrebleBoost,
@@ -42,6 +47,11 @@ impl Filter {
         Filter::Nightcore,
         Filter::Slowed,
         Filter::EightD,
+        Filter::LoFi,
+        Filter::Vaporwave,
+        Filter::Underwater,
+        Filter::Phone,
+        Filter::ConcertHall,
     ];
 
     pub fn label(self) -> &'static str {
@@ -53,6 +63,11 @@ impl Filter {
             Filter::Nightcore => "Nightcore",
             Filter::Slowed => "Slowed + reverb",
             Filter::EightD => "8D",
+            Filter::LoFi => "Lo-fi",
+            Filter::Vaporwave => "Vaporwave",
+            Filter::Underwater => "Underwater",
+            Filter::Phone => "Phone",
+            Filter::ConcertHall => "Concert hall",
             Filter::Mine(_) => "My sound",
         }
     }
@@ -66,6 +81,11 @@ impl Filter {
             Filter::Nightcore => "25% faster and higher",
             Filter::Slowed => "15% slower and lower, with a room",
             Filter::EightD => "Sound circles around your head (use headphones)",
+            Filter::LoFi => "A worn record: soft highs, a wobble, some crackle",
+            Filter::Vaporwave => "20% slower and lower, hazy and echoing",
+            Filter::Underwater => "Muffled, as if you'd dived in",
+            Filter::Phone => "Through a phone's tiny speaker",
+            Filter::ConcertHall => "From the middle of a big hall",
             Filter::Mine(_) => "Your own EQ, set in /settings",
         }
     }
@@ -79,6 +99,11 @@ impl Filter {
             Filter::Nightcore => "nightcore",
             Filter::Slowed => "slowed",
             Filter::EightD => "8d",
+            Filter::LoFi => "lofi",
+            Filter::Vaporwave => "vaporwave",
+            Filter::Underwater => "underwater",
+            Filter::Phone => "phone",
+            Filter::ConcertHall => "hall",
             Filter::Mine(_) => "mine",
         }
     }
@@ -93,7 +118,19 @@ impl Filter {
         match self {
             Filter::Nightcore => 1.25,
             Filter::Slowed => 0.85,
+            Filter::Vaporwave => 0.8,
             _ => 1.0,
+        }
+    }
+
+    /// How far the speed sways either way, like a worn tape. It evens out,
+    /// so the song keeps its time.
+    fn wobble(self) -> f64 {
+        match self {
+            Filter::LoFi => 0.003,
+            Filter::Vaporwave => 0.004,
+            Filter::Underwater => 0.006,
+            _ => 0.0,
         }
     }
 }
@@ -115,6 +152,7 @@ enum Shape {
     HighShelf,
     Peak,
     HighPass,
+    LowPass,
 }
 
 impl Biquad {
@@ -158,6 +196,14 @@ impl Biquad {
                 (1.0 + cos) / 2.0,
                 -(1.0 + cos),
                 (1.0 + cos) / 2.0,
+                1.0 + alpha,
+                -2.0 * cos,
+                1.0 - alpha,
+            ),
+            Shape::LowPass => (
+                (1.0 - cos) / 2.0,
+                1.0 - cos,
+                (1.0 - cos) / 2.0,
                 1.0 + alpha,
                 -2.0 * cos,
                 1.0 - alpha,
@@ -230,15 +276,31 @@ impl Allpass {
     }
 }
 
-/// A small room: Freeverb's tunings, with the right channel's delays
-/// slightly longer for width.
+/// Freeverb's tunings, with the right channel's delays slightly longer for
+/// width.
 struct Reverb {
     combs: [Vec<Comb>; CHANNELS],
     allpasses: [Vec<Allpass>; CHANNELS],
+    /// How long it rings (0 to 1), and how fast its highs die away.
+    feedback: f32,
+    damp: f32,
+    /// How loud the music goes in: a longer ring adds up to more.
+    drive: f32,
 }
 
 impl Reverb {
-    fn new() -> Self {
+    fn room() -> Self {
+        Self::new(1.0, 0.82, 0.25, 0.15)
+    }
+
+    /// Bigger and longer than the room, and darker, like a full hall.
+    fn hall() -> Self {
+        Self::new(1.9, 0.89, 0.4, 0.1)
+    }
+
+    /// `size` stretches the delays: 1 is a room.
+    fn new(size: f32, feedback: f32, damp: f32, drive: f32) -> Self {
+        let sized = |n: usize| (n as f32 * size) as usize;
         const COMBS: [usize; 4] = [1116, 1188, 1277, 1356];
         const ALLPASSES: [usize; 2] = [556, 441];
         const SPREAD: usize = 23;
@@ -246,11 +308,11 @@ impl Reverb {
             (
                 COMBS
                     .iter()
-                    .map(|&n| Comb::new(n + offset))
+                    .map(|&n| Comb::new(sized(n) + offset))
                     .collect::<Vec<_>>(),
                 ALLPASSES
                     .iter()
-                    .map(|&n| Allpass::new(n + offset))
+                    .map(|&n| Allpass::new(sized(n) + offset))
                     .collect::<Vec<_>>(),
             )
         };
@@ -259,15 +321,19 @@ impl Reverb {
         Self {
             combs: [left_combs, right_combs],
             allpasses: [left_allpasses, right_allpasses],
+            feedback,
+            damp,
+            drive,
         }
     }
 
     fn process(&mut self, frame: &mut [f32], wet: f32) {
-        let input = (frame[0] + frame[1]) * 0.5 * 0.15;
+        let input = (frame[0] + frame[1]) * 0.5 * self.drive;
+        let (feedback, damp) = (self.feedback, self.damp);
         for (c, sample) in frame.iter_mut().enumerate() {
             let mut out: f32 = self.combs[c]
                 .iter_mut()
-                .map(|comb| comb.process(input, 0.82, 0.25))
+                .map(|comb| comb.process(input, feedback, damp))
                 .sum();
             for allpass in &mut self.allpasses[c] {
                 out = allpass.process(out);
@@ -304,9 +370,9 @@ impl Speed {
                 break;
             }
             self.input
-                .extend(chunk.chunks_exact(CHANNELS).map(|f| [f[0], f[1]]));
+                .extend(chunk.as_chunks::<CHANNELS>().0.iter().map(|f| [f[0], f[1]]));
         }
-        for frame in out.chunks_exact_mut(CHANNELS) {
+        for frame in out.as_chunks_mut::<CHANNELS>().0 {
             let i = self.position.floor() as usize;
             let t = (self.position - i as f64) as f32;
             for (c, sample) in frame.iter_mut().enumerate() {
@@ -330,6 +396,55 @@ impl Speed {
     }
 }
 
+/// The dust on a worn record: a soft hiss, and a crackle now and then. It
+/// comes and goes with the music, so silence stays silent.
+struct Dust {
+    level: f32,
+    /// How loud the music has been just now.
+    music: f32,
+    /// What's left of the last crackle, and which way it leans.
+    crackle: f32,
+    lean: f32,
+    random: u32,
+}
+
+impl Dust {
+    fn new(level: f32) -> Self {
+        Self {
+            level,
+            music: 0.0,
+            crackle: 0.0,
+            lean: 0.5,
+            random: 0x9e37_79b9,
+        }
+    }
+
+    /// Xorshift: plenty random for noise, and cheap enough for every sample.
+    fn random(&mut self) -> f32 {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 17;
+        self.random ^= self.random << 5;
+        self.random as f32 / u32::MAX as f32
+    }
+
+    fn process(&mut self, frame: &mut [f32]) {
+        let loud = frame[0].abs().max(frame[1].abs());
+        // Up at once, down over about a second.
+        self.music = loud.max(self.music * 0.999_95);
+        // Seven crackles a second or so, each its own size.
+        if self.random() < 7.0 / SAMPLE_RATE as f32 {
+            self.crackle = 0.3 + 0.7 * self.random();
+            self.lean = self.random();
+        }
+        let amount = self.level * self.music.min(0.3);
+        let pop = self.crackle * (self.random() * 2.0 - 1.0) * amount;
+        self.crackle *= 0.96;
+        let hiss = (self.random() * 2.0 - 1.0) * amount * 0.12;
+        frame[0] += hiss + pop * (1.0 - self.lean) * 2.0;
+        frame[1] += hiss + pop * self.lean * 2.0;
+    }
+}
+
 /// Everything a filter needs, rebuilt when the filter changes.
 pub struct Dsp {
     filter: Filter,
@@ -338,6 +453,12 @@ pub struct Dsp {
     speed: Speed,
     reverb: Option<(Reverb, f32)>,
     pan_phase: f32,
+    wobble_phase: f64,
+    /// How hard the sound is squashed, the way tape and small speakers do.
+    warmth: Option<f32>,
+    /// How much of the stereo is left: 0 is mono.
+    width: f32,
+    dust: Option<Dust>,
 }
 
 impl Dsp {
@@ -345,6 +466,9 @@ impl Dsp {
         let mut eq = Vec::new();
         let mut pre_gain = 1.0;
         let mut reverb = None;
+        let mut warmth = None;
+        let mut width = 1.0;
+        let mut dust = None;
         match filter {
             Filter::Off | Filter::EightD => {}
             Filter::BassBoost => {
@@ -364,7 +488,44 @@ impl Dsp {
                 eq.push(Biquad::new(Shape::HighShelf, 6_000.0, 2.0, 0.7));
                 pre_gain = 0.9;
             }
-            Filter::Slowed => reverb = Some((Reverb::new(), 0.32)),
+            Filter::Slowed => reverb = Some((Reverb::room(), 0.32)),
+            Filter::LoFi => {
+                eq.push(Biquad::new(Shape::HighPass, 90.0, 0.0, 0.7));
+                eq.push(Biquad::new(Shape::LowPass, 3_800.0, 0.0, 0.7));
+                eq.push(Biquad::new(Shape::Peak, 350.0, 3.0, 0.8));
+                pre_gain = 0.85;
+                warmth = Some(1.6);
+                width = 0.6;
+                dust = Some(Dust::new(0.25));
+            }
+            Filter::Vaporwave => {
+                eq.push(Biquad::new(Shape::LowPass, 6_500.0, 0.0, 0.7));
+                eq.push(Biquad::new(Shape::LowShelf, 140.0, 3.0, 0.7));
+                pre_gain = 0.75;
+                reverb = Some((Reverb::hall(), 0.4));
+            }
+            Filter::Underwater => {
+                // Two in a row, for a steep drop.
+                eq.push(Biquad::new(Shape::LowPass, 520.0, 0.0, 0.8));
+                eq.push(Biquad::new(Shape::LowPass, 620.0, 0.0, 0.7));
+                pre_gain = 0.95;
+                width = 0.5;
+                reverb = Some((Reverb::room(), 0.25));
+            }
+            Filter::Phone => {
+                eq.push(Biquad::new(Shape::HighPass, 420.0, 0.0, 0.8));
+                eq.push(Biquad::new(Shape::HighPass, 420.0, 0.0, 0.7));
+                eq.push(Biquad::new(Shape::LowPass, 3_300.0, 0.0, 0.8));
+                eq.push(Biquad::new(Shape::Peak, 1_700.0, 5.0, 1.0));
+                pre_gain = 0.9;
+                warmth = Some(3.0);
+                width = 0.0;
+            }
+            Filter::ConcertHall => {
+                eq.push(Biquad::new(Shape::HighShelf, 7_000.0, -2.5, 0.7));
+                pre_gain = 0.85;
+                reverb = Some((Reverb::hall(), 0.45));
+            }
             Filter::Mine(gains) => {
                 for (i, (&(_, freq), &gain)) in EQ_BANDS.iter().zip(&gains).enumerate() {
                     let gain = gain.clamp(-EQ_RANGE, EQ_RANGE) as f32;
@@ -386,7 +547,7 @@ impl Dsp {
             }
         }
         if filter == Filter::EightD {
-            reverb = Some((Reverb::new(), 0.12));
+            reverb = Some((Reverb::room(), 0.12));
         }
         Self {
             filter,
@@ -395,6 +556,10 @@ impl Dsp {
             speed: Speed::new(),
             reverb,
             pan_phase: 0.0,
+            wobble_phase: 0.0,
+            warmth,
+            width,
+            dust,
         }
     }
 
@@ -404,8 +569,16 @@ impl Dsp {
 
     /// Fills `out`; `pull` renders more of the mixed stream on demand.
     pub fn render(&mut self, out: &mut [f32], pull: impl FnMut(&mut Vec<f32>)) {
-        let rate = self.filter.speed();
-        if rate == 1.0 {
+        let mut rate = self.filter.speed();
+        let wobble = self.filter.wobble();
+        if wobble > 0.0 {
+            // A slow sway with a quicker, smaller one on top; both even out.
+            let seconds = (out.len() / CHANNELS) as f64 / SAMPLE_RATE as f64;
+            let turn = 2.0 * std::f64::consts::PI * self.wobble_phase;
+            rate *= 1.0 + wobble * (0.75 * (turn * 0.5).sin() + 0.25 * (turn * 3.0).sin());
+            self.wobble_phase = (self.wobble_phase + seconds) % 2.0;
+        }
+        if rate == 1.0 && wobble == 0.0 {
             let mut pull = pull;
             let mut chunk = Vec::with_capacity(out.len());
             while chunk.len() < out.len() {
@@ -427,7 +600,7 @@ impl Dsp {
             return;
         }
         let pan_step = 2.0 * PI * 0.12 / SAMPLE_RATE as f32;
-        for frame in out.chunks_exact_mut(CHANNELS) {
+        for frame in out.as_chunks_mut::<CHANNELS>().0 {
             if self.pre_gain != 1.0 {
                 frame.iter_mut().for_each(|s| *s *= self.pre_gain);
             }
@@ -443,6 +616,21 @@ impl Dsp {
                 frame[0] = (mono * l + side * 0.5) * std::f32::consts::SQRT_2;
                 frame[1] = (mono * r - side * 0.5) * std::f32::consts::SQRT_2;
                 self.pan_phase = (self.pan_phase + pan_step) % (2.0 * PI);
+            }
+            if self.width != 1.0 {
+                let mono = (frame[0] + frame[1]) * 0.5;
+                let side = (frame[0] - frame[1]) * 0.5 * self.width;
+                frame[0] = mono + side;
+                frame[1] = mono - side;
+            }
+            if let Some(drive) = self.warmth {
+                // Quiet sounds keep their level; loud ones round off.
+                frame
+                    .iter_mut()
+                    .for_each(|s| *s = (*s * drive).tanh() / drive.sqrt());
+            }
+            if let Some(dust) = &mut self.dust {
+                dust.process(frame);
             }
             if let Some((reverb, wet)) = &mut self.reverb {
                 reverb.process(frame, *wet);
@@ -500,7 +688,9 @@ mod tests {
     fn nightcore_plays_faster_and_slowed_slower() {
         // A tone at 440 Hz should come out near 550 Hz / 374 Hz: count zero crossings.
         let crossings = |s: &[f32]| {
-            s.chunks_exact(2)
+            s.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|f| f[0])
                 .collect::<Vec<_>>()
                 .windows(2)
@@ -516,8 +706,14 @@ mod tests {
 
     #[test]
     fn effects_stay_stable_and_in_range() {
+        // Something low and something high: a phone plays only the high one.
+        let input: Vec<f32> = sine(220.0, 3 * 44_100)
+            .iter()
+            .zip(sine(1_000.0, 3 * 44_100))
+            .map(|(low, high)| (low + high) * 0.5)
+            .collect();
         for filter in Filter::ALL {
-            let out = run(filter, &sine(220.0, 3 * 44_100), 2 * 44_100);
+            let out = run(filter, &input, 2 * 44_100);
             assert!(out.iter().all(|s| s.is_finite()), "{filter:?} produced NaN");
             let peak = out.iter().fold(0f32, |m, s| m.max(s.abs()));
             assert!(peak < 1.2, "{filter:?} peaked at {peak}");
@@ -530,8 +726,8 @@ mod tests {
     #[test]
     fn eight_d_moves_sound_between_ears() {
         let out = run(Filter::EightD, &sine(440.0, 5 * 44_100), 5 * 44_100);
-        let left: Vec<f32> = out.chunks_exact(2).map(|f| f[0]).collect();
-        let right: Vec<f32> = out.chunks_exact(2).map(|f| f[1]).collect();
+        let left: Vec<f32> = out.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
+        let right: Vec<f32> = out.as_chunks::<2>().0.iter().map(|f| f[1]).collect();
         let window = 22_050;
         let balance: Vec<f32> = left
             .chunks(window)
@@ -542,6 +738,45 @@ mod tests {
             .iter()
             .fold((f32::MAX, 0f32), |(a, b), x| (a.min(*x), b.max(*x)));
         assert!(max / min > 2.0, "pan barely moved: {balance:?}");
+    }
+
+    #[test]
+    fn muffled_and_tinny_filters_cut_what_they_should() {
+        let level = |filter, freq| rms(&run(filter, &sine(freq, 44_100), 44_100)[20_000..]);
+        for (filter, kept, cut) in [
+            (Filter::Underwater, 200.0, 3_000.0),
+            (Filter::Phone, 1_500.0, 100.0),
+            (Filter::Phone, 1_500.0, 9_000.0),
+            (Filter::LoFi, 500.0, 12_000.0),
+            (Filter::Vaporwave, 500.0, 16_000.0),
+        ] {
+            let (kept, cut) = (level(filter, kept), level(filter, cut));
+            assert!(kept > cut * 4.0, "{filter:?}: kept {kept}, cut {cut}");
+        }
+    }
+
+    #[test]
+    fn a_hall_rings_on_longer_than_a_room() {
+        let mut input = sine(440.0, 22_050);
+        input.resize(4 * 44_100 * CHANNELS, 0.0);
+        let tail = |filter| rms(&run(filter, &input, 3 * 44_100)[2 * 44_100 * CHANNELS..]);
+        assert!(tail(Filter::ConcertHall) > tail(Filter::EightD) * 3.0);
+    }
+
+    #[test]
+    fn dust_and_wobble_leave_silence_and_time_alone() {
+        let quiet = run(Filter::LoFi, &vec![0.0; 2 * 88_200], 44_100);
+        assert_eq!(rms(&quiet), 0.0);
+        // Ten seconds of output take ten seconds of the song.
+        let mut dsp = Dsp::new(Filter::LoFi);
+        let mut used = 0;
+        for _ in 0..500 {
+            dsp.render(&mut [0.0; 882 * CHANNELS], |buf| {
+                used += 882;
+                buf.resize(882 * CHANNELS, 0.0);
+            });
+        }
+        assert!((440_000..=443_500).contains(&used), "{used} frames");
     }
 
     #[test]

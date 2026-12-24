@@ -62,6 +62,27 @@ impl Engine {
             let _ = spirc.pause();
         }
     }
+
+    pub fn is_connect(&self) -> bool {
+        matches!(self.inner.lock().mode, Mode::Connect { .. })
+    }
+
+    /// The Spotify app's own up next, shown on the panel while it's in control.
+    pub fn set_connect_up_next(&self, tracks: Vec<TrackInfo>) {
+        let mut g = self.inner.lock();
+        if !matches!(g.mode, Mode::Connect { .. }) {
+            return;
+        }
+        let same = tracks.len() == g.connect_up_next.len()
+            && tracks
+                .iter()
+                .zip(&g.connect_up_next)
+                .all(|(a, b)| a.id == b.id);
+        if !same {
+            g.connect_up_next = tracks.into_iter().map(Arc::new).collect();
+            g.notify(Notice::Changed);
+        }
+    }
 }
 
 impl Inner {

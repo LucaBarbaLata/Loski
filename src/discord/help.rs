@@ -108,7 +108,7 @@ impl Topic {
             Topic::Sound => "Changes are heard straight away, by everyone in the call.",
             Topic::Phone => "Control me from the Spotify app.",
             Topic::Music => "Your Spotify library, and what you've played with me.",
-            Topic::Stats => "Counted from what you play with me.",
+            Topic::Stats => "Counted from what plays while you're in the call with me.",
             Topic::Friends => "Everyone in the call can join in.",
             Topic::Settings => "Cards only you can see.",
         }
@@ -122,8 +122,8 @@ impl Topic {
             Topic::Queue => "What's next, and changing it",
             Topic::Sound => "Filters, crossfade, sleep timer",
             Topic::Phone => "Spotify Connect and follow mode",
-            Topic::Music => "Liked Songs, playlists, history, mixes",
-            Topic::Stats => "Stats, Wrapped, monthly recaps",
+            Topic::Music => "Liked Songs, playlists, mixes, scenes",
+            Topic::Stats => "Stats, badges, leaderboard, Wrapped",
             Topic::Friends => "Requests, likes, votes, co-DJs",
             Topic::Settings => "Settings, customize, status",
         }
@@ -144,8 +144,12 @@ impl Topic {
             Topic::Music => &[
                 ("history", "Recent plays", Icon::History),
                 ("mix", "My mixes", Icon::Add),
+                ("scenes", "My scenes", Icon::Play),
             ],
-            Topic::Stats => &[("stats", "My stats", Icon::Stats)],
+            Topic::Stats => &[
+                ("stats", "My stats", Icon::Stats),
+                ("profile", "My profile", Icon::Friends),
+            ],
             Topic::Friends => &[("friends", "Co-DJs", Icon::Friends)],
             Topic::Settings => &[
                 ("settings", "Settings", Icon::Settings),
@@ -190,8 +194,8 @@ pub const ENTRIES: &[Entry] = &[
     entry(
         Topic::Playing,
         &["play"],
-        "a song, album, playlist or artist. Start typing for suggestions, or paste a Spotify link.",
-        "song music start listen search link add album playlist artist",
+        "a song, album, playlist or artist. Start typing for suggestions, or paste a link: Spotify, YouTube, Apple Music, Deezer, SoundCloud or TikTok.",
+        "song music start listen search link add album playlist artist youtube apple deezer soundcloud tiktok",
         Queue,
     ),
     entry(
@@ -309,8 +313,8 @@ pub const ENTRIES: &[Entry] = &[
     entry(
         Topic::Voice,
         &[],
-        "**{bot}, like this** puts your ♥ on the song, and **{bot}, skip** counts as your vote to skip unless you run me.",
-        "voice say like heart love vote skip",
+        "**{bot}, like** puts your ♥ on the song, and **unlike** takes it back. **{bot}, skip** counts as your vote to skip unless you run me.",
+        "voice say like unlike heart love vote skip",
         Listener,
     ),
     entry(
@@ -330,8 +334,15 @@ pub const ENTRIES: &[Entry] = &[
     entry(
         Topic::Voice,
         &[],
-        "**{bot}, play** *a song* **next** · **more like this** (a radio) · **repeat this song** · **repeat the queue** · **repeat off** · **forward 30 seconds** · **back 10 seconds**",
-        "voice say next radio repeat loop forward rewind seconds",
+        "**{bot}, who sings this?** · **what album is this?** · **what year is this from?** · **how long is left?** · **what's next?** · **what was the last song?** · **who added this?** · **how many times have I heard this?** · **how many songs are in the queue?**",
+        "voice say question questions ask who sings artist album year old long left next last added heard queue",
+        Listener,
+    ),
+    entry(
+        Topic::Voice,
+        &[],
+        "**{bot}, play** *a song* **next** · **more like this** (a radio) · **something like** *a song or artist* · **repeat this song** · **repeat the queue** · **repeat off** · **forward 30 seconds** · **back 10 seconds**",
+        "voice say next radio similar something like repeat loop forward rewind seconds",
         Full,
     ),
     entry(
@@ -365,8 +376,15 @@ pub const ENTRIES: &[Entry] = &[
     entry(
         Topic::Voice,
         &[],
-        "On a slower computer (a Raspberry Pi, an old laptop), pick the **Quick** speech model in /voice: /voice says how long a command takes to understand here.",
-        "voice slow lag wait raspberry pi model quick accurate speed",
+        "Pick the voice I answer in under **Talking back** in /voice. **Heart** is a good one to start with, and an NVIDIA graphics card can run Chatterbox, the most natural.",
+        "voice talking back talk speak answer out loud heart bella michael kokoro piper chatterbox nvidia",
+        Owner,
+    ),
+    entry(
+        Topic::Voice,
+        &[],
+        "I pick the speech model that suits this computer, **Accurate** or **Quick**, and /voice says how long a command takes to understand here. You can pick one yourself there. It's only in memory while someone I listen to is in my call.",
+        "voice slow lag wait raspberry pi model quick accurate automatic speed memory ram",
         Owner,
     ),
     entry(
@@ -378,9 +396,9 @@ pub const ENTRIES: &[Entry] = &[
     ),
     entry(
         Topic::Queue,
-        &["skipto"],
-        "jump ahead to a song in the queue.",
-        "jump go position",
+        &["skip"],
+        "with `to:5` jumps ahead to song 5 in the queue.",
+        "skipto jump go position",
         Full,
     ),
     entry(
@@ -392,9 +410,9 @@ pub const ENTRIES: &[Entry] = &[
     ),
     entry(
         Topic::Queue,
-        &["remove", "dedupe"],
-        "take out a song or a run of them, or the repeats.",
-        "delete drop duplicates repeats",
+        &["remove"],
+        "take out a song or a run of them.",
+        "delete drop",
         Full,
     ),
     entry(
@@ -407,29 +425,29 @@ pub const ENTRIES: &[Entry] = &[
     entry(
         Topic::Queue,
         &["clear"],
-        "empty the queue; the song playing carries on. Undo is there for a moment.",
-        "empty wipe undo",
+        "empty the queue; the song playing carries on. With `repeats:True`, only songs that are in there twice go. Undo is there for a moment.",
+        "empty wipe undo dedupe duplicates repeats",
         Full,
     ),
     entry(
         Topic::Sound,
         &["filter"],
-        "bass, treble or vocal boost, nightcore, slowed + reverb, 8D or My sound. Also in the panel's Sound menu.",
-        "bass nightcore slowed reverb 8d effect vocal treble",
+        "bass, treble or vocal boost, nightcore, slowed + reverb, 8D, lo-fi, vaporwave, underwater, phone, concert hall or My sound. Also in the panel's Sound menu.",
+        "bass nightcore slowed reverb 8d effect vocal treble lofi lo-fi vaporwave underwater phone hall",
         Full,
     ),
     entry(
         Topic::Sound,
-        &["crossfade"],
-        "blend each song into the next; albums stay gapless.",
-        "fade blend gap gapless transition",
-        Full,
+        &["settings"],
+        "has **crossfade**: blend each song into the next, for as long as you say or as its ending calls for; albums stay gapless.",
+        "crossfade fade blend gap gapless transition",
+        Owner,
     ),
     entry(
         Topic::Sound,
-        &["normalize"],
-        "even out loud and quiet songs.",
-        "level loudness normalise",
+        &["settings"],
+        "has **volume levelling** too: evens out loud and quiet songs.",
+        "level loudness normalise normalize",
         Owner,
     ),
     entry(
@@ -455,15 +473,15 @@ pub const ENTRIES: &[Entry] = &[
     ),
     entry(
         Topic::Phone,
-        &["follow"],
-        "play along with whatever you're playing on Spotify.",
-        "mirror sync spotify phone",
+        &["join"],
+        "with `follow:True` plays along with whatever you're playing on Spotify; `follow:False` stops.",
+        "follow mirror sync spotify phone",
         Owner,
     ),
     entry(
         Topic::Music,
         &["liked"],
-        "your Liked Songs, or `from:friends` for the ones your friends liked.",
+        "your Liked Songs, newest first; `from:friends` has the ones your friends liked.",
         "likes favourites favorites hearts library",
         Owner,
     ),
@@ -503,10 +521,38 @@ pub const ENTRIES: &[Entry] = &[
         Owner,
     ),
     entry(
+        Topic::Music,
+        &["scene save", "scene start"],
+        "music, a sound and a volume under one name, like **Gaming**, started with one button.",
+        "scenes preset mood gaming button volume filter",
+        Owner,
+    ),
+    entry(
         Topic::Stats,
         &["stats"],
-        "listening time, top songs, artists and genres, streaks, and who you listen with.",
-        "statistics top time numbers chart genres",
+        "listening time, top songs, artists and genres, streaks, and who you listen with, next to the stretch before. For any days you like: `from:Dec 1 to:Dec 14`.",
+        "statistics top time numbers chart genres compare dates days month year from",
+        Owner,
+    ),
+    entry(
+        Topic::Stats,
+        &["profile"],
+        "your listening with me, and the badges you've earned for hours, streaks, new artists and more.",
+        "badges milestones achievements level me",
+        Listener,
+    ),
+    entry(
+        Topic::Stats,
+        &["leaderboard"],
+        "who listened most in this server this week, and to what.",
+        "ranking week weekly top listeners server",
+        Listener,
+    ),
+    entry(
+        Topic::Stats,
+        &[],
+        "The week's leaderboard can go up in a channel every Monday: Settings → Friends.",
+        "leaderboard weekly monday channel post",
         Owner,
     ),
     entry(
@@ -786,7 +832,8 @@ const FILLER: [&str; 24] = [
 
 /// The entries that match `query` best, most first. A word counts most when
 /// it names a command, then when it's one of the entry's keywords, then
-/// anywhere in its text; "skipping" finds "skip".
+/// anywhere in its text; "skipping" finds "skip", and the very word goes
+/// before one that's only close.
 pub fn search(view: &HelpView, query: &str) -> Vec<&'static Entry> {
     let words: Vec<String> = query
         .to_lowercase()
@@ -815,7 +862,8 @@ pub fn search(view: &HelpView, query: &str) -> Vec<&'static Entry> {
             let score = words
                 .iter()
                 .map(|w| {
-                    if names.iter().any(|n| close(w, n)) {
+                    let exact = names.iter().chain(&keywords).any(|n| n == w);
+                    let found = if names.iter().any(|n| close(w, n)) {
                         6
                     } else if keywords.iter().any(|k| close(w, k)) {
                         3
@@ -823,7 +871,8 @@ pub fn search(view: &HelpView, query: &str) -> Vec<&'static Entry> {
                         1
                     } else {
                         0
-                    }
+                    };
+                    found + u32::from(exact)
                 })
                 .sum();
             (score, i, e)
@@ -915,6 +964,12 @@ mod tests {
     #[test]
     fn entries_ask_what_their_commands_need() {
         for entry in ENTRIES {
+            if entry.text.contains("`follow:True`") {
+                // Anyone who adds songs may call Loski over, but following
+                // is for your Spotify.
+                assert_eq!(entry.needs, Access::Owner);
+                continue;
+            }
             if let Some(needs) = entry
                 .commands
                 .iter()
@@ -931,7 +986,7 @@ mod tests {
         let listener = view(Access::Listener);
         assert_eq!(
             listener.topics(),
-            [Topic::Playing, Topic::Voice, Topic::Friends]
+            [Topic::Playing, Topic::Voice, Topic::Stats, Topic::Friends]
         );
         assert!(
             listener
@@ -954,6 +1009,12 @@ mod tests {
         assert_eq!(first("make it louder"), Some(&["volume"][..]));
         assert_eq!(first("change the bot's picture"), Some(&["customize"][..]));
         assert_eq!(first("bass"), Some(&["filter"][..]));
+        // Commands that moved are found by their old names.
+        assert_eq!(first("crossfade"), Some(&["settings"][..]));
+        assert_eq!(first("normalize"), Some(&["settings"][..]));
+        assert_eq!(first("skipto"), Some(&["skip"][..]));
+        assert_eq!(first("dedupe"), Some(&["clear"][..]));
+        assert_eq!(first("follow"), Some(&["join"][..]));
         assert!(
             search(&owner, "reorder the queue")
                 .iter()

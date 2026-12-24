@@ -6,12 +6,17 @@
 use std::{
     f32::consts::TAU,
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use whisper_rs::{WhisperContext, WhisperContextParameters, WhisperState};
 
 use super::{
-    FRAME, RATE, Segmenter, Spoken, edit_distance, prompt, sure_enough, transcribe, understand,
+    Bit, Detector, FRAME, RATE, Segmenter, Spoken, cut_short, edit_distance, prompt, sure_enough,
+    threads, transcribe, understand,
 };
 
 /// A recorded clip: what's said, and what should happen.
@@ -53,6 +58,21 @@ const AROUND: [Around; 5] = [
     Around::Talk(10.0),
 ];
 
+/// The speech model and Silero, as one worker has them.
+struct Ears {
+    state: WhisperState,
+    silero: Detector,
+}
+
+impl Ears {
+    fn new(context: &WhisperContext) -> Self {
+        Self {
+            state: context.create_state().unwrap(),
+            silero: Detector::new().unwrap(),
+        }
+    }
+}
+
 /// What one clip came to.
 #[derive(Default)]
 struct Outcome {
@@ -93,10 +113,23 @@ pub fn run() {
     let dir = PathBuf::from(std::env::var("LOSKI_BENCH").expect("LOSKI_BENCH: the clips' folder"));
     // Part of a label, to run just those: "clean", "music", "talk".
     let only = std::env::var("LOSKI_BENCH_ONLY").unwrap_or_default();
+    if only.is_empty() || only.contains("memory") {
+        memory(Path::new(&model));
+    }
+    if only == "memory" {
+        return;
+    }
     whisper_rs::install_logging_hooks();
     let context =
         WhisperContext::new_with_params(&model, WhisperContextParameters::default()).unwrap();
-    let mut state = context.create_state().unwrap();
+    let mut ears = Ears::new(&context);
+    // How many clips are heard side by side, with a thread each: far quicker
+    // than one after another with four, and what's heard is the same.
+    let jobs = std::env::var("LOSKI_BENCH_JOBS")
+        .ok()
+        .and_then(|jobs| jobs.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() * 2 / 3))
+        .max(1);
     let commands = load(&dir.join("commands"), true);
     let talk = load(&dir.join("talk"), false);
     // The kind of artists someone who plays these songs has in their history.
@@ -119,8 +152,9 @@ pub fn run() {
         if !only.split(',').any(|o| around.label().contains(o)) {
             continue;
         }
-        let mut report = Report::default();
-        for (i, clip) in commands.iter().chain(&talk).enumerate() {
+        let clips: Vec<&Clip> = commands.iter().chain(&talk).collect();
+        let outcomes = side_by_side(&context, jobs, clips.len(), |ears, i| {
+            let clip = clips[i];
             let length = RATE + clip.samples.len() + 2 * RATE;
             let background = match around {
                 Around::Quiet => None,
@@ -145,10 +179,22 @@ pub fn run() {
                     Some(under(&looped, &clip.samples, db))
                 }
             };
-            let outcome = hear(&mut state, &prompts, &clip.samples, background.as_deref());
+            hear(ears, &prompts, &clip.samples, background.as_deref(), 1)
+        });
+        let mut report = Report::default();
+        for (clip, outcome) in clips.iter().zip(outcomes) {
             report.add(clip, outcome);
         }
         report.print(&around.label());
+    }
+    if only.is_empty() || only.contains("speed") {
+        // By itself, and with all its threads, as in a call.
+        let mut report = Report::default();
+        for clip in commands.iter().step_by(3) {
+            let outcome = hear(&mut ears, &prompts, &clip.samples, None, threads());
+            report.add(clip, outcome);
+        }
+        report.print_speed();
     }
     if only.is_empty() || only.contains("hum") {
         println!("\n== humming ==");
@@ -158,7 +204,7 @@ pub fn run() {
             .enumerate()
         {
             let tune = hum(base, seconds, n as u32);
-            let outcome = hear(&mut state, &prompts, &tune, None);
+            let outcome = hear(&mut ears, &prompts, &tune, None, threads());
             let meant = outcome
                 .heard
                 .iter()
@@ -180,6 +226,60 @@ pub fn run() {
             );
         }
     }
+}
+
+/// What the model takes in memory, and what's left of that once it rests.
+fn memory(model: &Path) {
+    let mb = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let kb = status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|l| l.split_whitespace().next()?.parse::<u32>().ok());
+        kb.unwrap_or(0) / 1024
+    };
+    let before = mb();
+    let (recognizer, tried) = super::Recognizer::start(model).unwrap();
+    let loaded = mb();
+    drop(recognizer);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    super::give_back_memory();
+    println!("\n== memory ==");
+    println!(
+        "memory    {before} MB before, {loaded} MB with the model, {} MB once it rests ({} ms to try)",
+        mb(),
+        tried.as_millis()
+    );
+}
+
+/// Runs `hear` for each of `count` clips on `jobs` threads, each with its own
+/// state for the model.
+fn side_by_side(
+    context: &WhisperContext,
+    jobs: usize,
+    count: usize,
+    hear: impl Fn(&mut Ears, usize) -> Outcome + Sync,
+) -> Vec<Outcome> {
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(Vec::with_capacity(count));
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(count) {
+            scope.spawn(|| {
+                let mut ears = Ears::new(context);
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    let outcome = hear(&mut ears, i);
+                    done.lock().unwrap().push((i, outcome));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, outcome)| outcome).collect()
 }
 
 /// Someone humming a tune at around `base` Hz, at 16 kHz: notes that move
@@ -209,10 +309,11 @@ fn hum(base: f32, seconds: f32, seed: u32) -> Vec<f32> {
 /// `prompts` as Loski uses them: the first listen without artists, and a
 /// second with them for a song asked for.
 fn hear(
-    state: &mut WhisperState,
+    ears: &mut Ears,
     prompts: &(String, String),
     voice: &[f32],
     background: Option<&[f32]>,
+    threads: i32,
 ) -> Outcome {
     let lead = RATE;
     let mut mic = vec![0.0; lead + voice.len() + 2 * RATE];
@@ -236,17 +337,32 @@ fn hear(
         if background.is_none() && pcm.iter().all(|s| s.unsigned_abs() < 64) {
             cutter.silence();
         } else {
-            cutter.hear(&pcm);
+            cutter.hear(&pcm, |samples| ears.silero.speech(samples));
         }
         let Some(audio) = cutter.finished() else {
             continue;
         };
         outcome.bits += 1;
         let samples: Vec<f32> = audio.iter().map(|&s| f32::from(s) / 32768.0).collect();
-        let mut heard = transcribe(state, &samples, &prompts.0).unwrap();
+        let mut listen = |prompt: &str, wide: bool| {
+            let bit = Bit {
+                samples: samples.clone(),
+                prompt: prompt.to_string(),
+                wide,
+            };
+            transcribe(&mut ears.state, &bit, threads).unwrap()
+        };
+        let mut heard = listen(&prompts.0, false);
+        if cut_short(&heard.text, &["Loski".to_string()]) {
+            let again = listen(&prompts.0, true);
+            heard = super::Heard {
+                took: heard.took + again.took,
+                ..again
+            };
+        }
         let first = understand(&heard.text, "Loski");
         if matches!(&first, Some(Ok(asked)) if asked.names_something()) && prompts.0 != prompts.1 {
-            let again = transcribe(state, &samples, &prompts.1).unwrap();
+            let again = listen(&prompts.1, false);
             if matches!(understand(&again.text, "Loski"), Some(Ok(better)) if better.names_something())
             {
                 heard = super::Heard {
@@ -338,16 +454,6 @@ impl Report {
     }
 
     fn print(&self, label: &str) {
-        let mut took = self.took_ms.clone();
-        took.sort_unstable();
-        let mut answer = self.answer_ms.clone();
-        answer.sort_unstable();
-        let average = |v: &[u128]| v.iter().sum::<u128>() / v.len().max(1) as u128;
-        let at = |v: &[u128], share: f32| {
-            v.get(((v.len() as f32 * share) as usize).min(v.len().saturating_sub(1)))
-                .copied()
-                .unwrap_or(0)
-        };
         println!("\n== {label} ==");
         println!(
             "commands  {}/{} right, {} wrong, {} missed ({} never cut out of the background)",
@@ -356,18 +462,6 @@ impl Report {
         println!(
             "talk      {}/{} set something off, {} only got the name",
             self.set_off, self.talk, self.name_only
-        );
-        println!(
-            "model     {} ms on average, 95% under {} ms, slowest {} ms ({} bits)",
-            average(&took),
-            at(&took, 0.95),
-            took.last().copied().unwrap_or(0),
-            took.len()
-        );
-        println!(
-            "answer    {} ms on average after they stop talking, slowest {} ms",
-            average(&answer),
-            answer.last().copied().unwrap_or(0)
         );
         let mut sure = self.sure_right.clone();
         sure.sort_by(f32::total_cmp);
@@ -383,15 +477,44 @@ impl Report {
     }
 }
 
+impl Report {
+    fn print_speed(&self) {
+        let mut took = self.took_ms.clone();
+        took.sort_unstable();
+        let mut answer = self.answer_ms.clone();
+        answer.sort_unstable();
+        let average = |v: &[u128]| v.iter().sum::<u128>() / v.len().max(1) as u128;
+        let at = |v: &[u128], share: f32| {
+            v.get(((v.len() as f32 * share) as usize).min(v.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(0)
+        };
+        println!("\n== speed ==");
+        println!(
+            "model     {} ms on average, half under {} ms, slowest {} ms ({} bits)",
+            average(&took),
+            at(&took, 0.5),
+            took.last().copied().unwrap_or(0),
+            took.len()
+        );
+        println!(
+            "answer    {} ms on average after they stop talking, slowest {} ms",
+            average(&answer),
+            answer.last().copied().unwrap_or(0)
+        );
+    }
+}
+
 /// Whether `got` is the command `expected` names: "Skip", "Volume(30)", or
 /// "Play:numb by linkin park" for a song (a few letters off is fine; Spotify's
 /// search copes).
-fn matches(got: &Spoken, expected: &str) -> bool {
+pub fn matches(got: &Spoken, expected: &str) -> bool {
     let named = match got {
         Spoken::Play(query) => Some(("Play", query)),
         Spoken::PlayNext(query) => Some(("PlayNext", query)),
         Spoken::Add(query) => Some(("Add", query)),
         Spoken::Playlist(query) => Some(("Playlist", query)),
+        Spoken::SomethingLike(query) => Some(("SomethingLike", query)),
         _ => None,
     };
     match (named, expected.split_once(':')) {
@@ -461,7 +584,9 @@ fn read_wav(path: &Path) -> Vec<f32> {
             }
             b"data" => {
                 return body
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
                     .collect();
             }

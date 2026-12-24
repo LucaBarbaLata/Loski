@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod connect;
 pub mod library;
+pub mod links;
 pub mod web;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -62,6 +63,8 @@ pub enum Lookup {
     Playlist(SpotifyId),
     Artist(SpotifyId),
     ShortLink(String),
+    /// A link from YouTube, Apple Music and so on (see `links.rs`).
+    Elsewhere(links::Link),
     Text(String),
 }
 
@@ -130,6 +133,38 @@ impl Spotify {
         Ok(session)
     }
 
+    /// What playing a song needs from Spotify, without playing it: the
+    /// song's details, the key to its audio and where to download that
+    /// audio from. This is what breaks when Spotify changes something.
+    pub async fn check_playback(&self, id: SpotifyId) -> Result<()> {
+        use librespot_core::cdn_url::CdnUrl;
+        use librespot_metadata::audio::AudioFileFormat;
+
+        let session = self.session();
+        let track = Track::get(&session, &SpotifyUri::Track { id })
+            .await
+            .map_err(|e| anyhow!("song details: {e}"))?;
+        // The formats Loski plays, best first.
+        let file = [
+            AudioFileFormat::OGG_VORBIS_320,
+            AudioFileFormat::OGG_VORBIS_160,
+            AudioFileFormat::OGG_VORBIS_96,
+        ]
+        .iter()
+        .find_map(|format| track.files.get(format).copied())
+        .ok_or_else(|| anyhow!("no audio Loski can play for {}", track.name))?;
+        session
+            .audio_key()
+            .request(id, file)
+            .await
+            .map_err(|e| anyhow!("the audio's key: {e}"))?;
+        CdnUrl::new(file)
+            .resolve_audio(&session)
+            .await
+            .map_err(|e| anyhow!("where the audio is: {e}"))?;
+        Ok(())
+    }
+
     pub async fn resolve(&self, lookup: Lookup) -> Result<Option<Resolved>> {
         let session = self.session();
         let resolved = match lookup {
@@ -137,10 +172,23 @@ impl Spotify {
             Lookup::ShortLink(link) => {
                 let resolved_link = self.expand_short_link(&link).await?;
                 return match parse_lookup(&resolved_link) {
-                    Lookup::Text(_) | Lookup::ShortLink(_) => Err(anyhow!(
+                    Lookup::Text(_) | Lookup::ShortLink(_) | Lookup::Elsewhere(_) => Err(anyhow!(
                         "that link doesn't point to a Spotify song, album or playlist"
                     )),
                     other => Box::pin(self.resolve(other)).await,
+                };
+            }
+            Lookup::Elsewhere(link) => {
+                return match self.find_elsewhere(&link).await? {
+                    links::Found::Song(track) => Ok(Some(Resolved {
+                        tracks: vec![*track],
+                        source: None,
+                        truncated: false,
+                    })),
+                    links::Found::Album(id) => Box::pin(self.resolve(Lookup::Album(id))).await,
+                    links::Found::Maybe { query, .. } => Err(anyhow!(
+                        "I'm not sure which song on Spotify that is. Try its name: “{query}”"
+                    )),
                 };
             }
             Lookup::Track(id) => {
@@ -339,7 +387,10 @@ pub fn parse_lookup(input: &str) -> Lookup {
         }
     }
 
-    Lookup::Text(s.to_string())
+    match links::parse(s) {
+        Some(link) => Lookup::Elsewhere(link),
+        None => Lookup::Text(s.to_string()),
+    }
 }
 
 fn from_kind(kind: &str, id: &str) -> Option<Lookup> {

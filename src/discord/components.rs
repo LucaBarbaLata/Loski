@@ -15,7 +15,7 @@ use super::{
     friends::{self, Access},
     hearing, help,
     interact::Ix,
-    library, lyrics, mixes, oops, panel, recap, requests, settings, sound, stats, voice,
+    library, lyrics, mixes, oops, panel, recap, requests, scenes, settings, sound, stats, voice,
 };
 use crate::{
     dsp::Filter,
@@ -320,7 +320,7 @@ async fn loski(
         }
         "loski:radio" => {
             ix.ack().await?;
-            library::radio_from_current(core).await?;
+            library::radio_from_current(core, &app.store).await?;
             return Ok(());
         }
         "loski:more" => match value {
@@ -331,6 +331,7 @@ async fn loski(
                     return Err(oops(reason));
                 }
             }
+            Some("scenes") => return commands::shortcut(ix, "scenes").await,
             Some("eq") => {
                 let card = sound::eq_card(&app.icons, &sound::EqView::read(app), false);
                 return ix.reply_private(vec![card]).await;
@@ -386,7 +387,7 @@ async fn loski(
             }
             Some("radio") => {
                 ix.ack().await?;
-                library::radio_from_current(core).await?;
+                library::radio_from_current(core, &app.store).await?;
                 return Ok(());
             }
             Some("repost") => {
@@ -492,6 +493,9 @@ async fn loski(
             if let Some(rest) = other.strip_prefix("loski:lyricspage:") {
                 return lyrics::turn_page(ix, core, rest).await;
             }
+            if let Some(name) = other.strip_prefix("loski:scene:") {
+                return scenes::start_from_card(ix, name).await;
+            }
             if let Some(rest) = other.strip_prefix("loski:mixgo:") {
                 return mixes::play_from_card(ix, rest).await;
             }
@@ -504,6 +508,7 @@ async fn loski(
             if let Some(rest) = other.strip_prefix("loski:stats:") {
                 return match rest.strip_prefix("play:") {
                     Some(key) => stats::play_top(ix, key).await,
+                    None if rest == "pick" => stats::switch_tab(ix, value.unwrap_or("month")).await,
                     None => stats::switch_tab(ix, rest).await,
                 };
             }
@@ -537,6 +542,7 @@ pub async fn modal(app: Arc<App>, interaction: Interaction) {
         "loski:m:qsave" => save_queue_form(&ix, &text("name")).await,
         "loski:m:recapsave" => recap::save_mix(&ix, &text("name")).await,
         "loski:m:tz" => settings::set_timezone(&ix, &text("tz")).await,
+        "loski:m:dates" => stats::choose_days(&ix, &text("from"), &text("to")).await,
         "loski:m:me" => customize::edited(&ix, &data).await,
         "loski:m:here" => customize::edited_here(&ix, &data).await,
         "loski:m:helpfind" => help::found(&ix, &text("what")).await,

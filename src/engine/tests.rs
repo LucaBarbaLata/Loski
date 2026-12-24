@@ -16,7 +16,7 @@ use librespot_playback::player::PlayerEvent;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::mpsc;
 
-use super::*;
+use super::{deck::DeckPlayer, *};
 use crate::{audio::Mixer, store::Store, track::TrackInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,9 +149,11 @@ impl Harness {
             listen: None,
             played: Vec::new(),
             connect_up_next: Vec::new(),
-            audience: Vec::new(),
+            audience: Audience::default(),
             alone: false,
             played_clock: Default::default(),
+            scout: None,
+            readied: None,
         };
         Self {
             engine: Engine {
@@ -311,7 +313,7 @@ async fn repeat_one_replays_until_you_skip() {
 #[tokio::test]
 async fn crossfade_blends_into_the_next_song_on_the_other_deck() {
     let mut h = Harness::new();
-    h.engine.set_crossfade(6);
+    h.engine.set_crossfade(Crossfade::Secs(6));
     h.engine.enqueue(songs(1..=2), false);
     h.playing(0);
     h.calls(0);
@@ -340,7 +342,7 @@ async fn crossfade_blends_into_the_next_song_on_the_other_deck() {
 #[tokio::test]
 async fn albums_stay_gapless_even_with_crossfade_on() {
     let mut h = Harness::new();
-    h.engine.set_crossfade(6);
+    h.engine.set_crossfade(Crossfade::Secs(6));
     h.engine
         .enqueue(vec![song(1, "Discovery"), song(2, "Discovery")], false);
     let request = h.playing(0);
@@ -385,7 +387,7 @@ async fn a_quiet_ending_moves_on_to_the_next_song() {
 #[tokio::test]
 async fn a_quiet_ending_starts_the_crossfade_early() {
     let mut h = Harness::new();
-    h.engine.set_crossfade(6);
+    h.engine.set_crossfade(Crossfade::Secs(6));
     h.engine.enqueue(songs(1..=2), false);
     h.playing(0);
     h.calls(0);
@@ -394,6 +396,80 @@ async fn a_quiet_ending_starts_the_crossfade_early() {
     h.inner().on_tick();
     assert_eq!(h.calls(1), [Call::Load(2, true, 0)]);
     assert!(h.calls(0).is_empty());
+}
+
+#[tokio::test]
+async fn the_automatic_crossfade_goes_by_how_the_song_ends() {
+    let mut h = Harness::new();
+    h.engine.set_crossfade(Crossfade::Auto);
+    h.engine.enqueue(songs(1..=2), false);
+    h.playing(0);
+    h.calls(0);
+    let reader = Arc::new(FakePlayer::default());
+    h.inner().scout = Some(outro::Scout::pretend(reader.clone()));
+
+    // With the end in sight, it's read on the spare player.
+    h.inner().clock.run_from(140_000);
+    h.inner().on_tick();
+    assert!(reader.calls.lock().is_empty());
+    h.inner().clock.run_from(155_000);
+    h.inner().on_tick();
+    h.inner().on_tick();
+    assert_eq!(
+        std::mem::take(&mut *reader.calls.lock()),
+        [Call::Load(1, true, 175_000)]
+    );
+
+    // The music stops four seconds before the song does, without fading.
+    let levels: Vec<f32> = (0..250).map(|i| if i < 210 { 0.3 } else { 0.0 }).collect();
+    h.inner().scout.as_ref().unwrap().pretend_read(&levels);
+    h.inner().clock.run_from(186_000);
+    h.inner().on_tick();
+    h.inner().on_tick();
+    assert_eq!(h.calls(1), [Call::Preload(2)]);
+    h.inner().clock.run_from(194_200);
+    h.inner().on_tick();
+    assert_eq!(h.calls(1), [Call::Load(2, true, 0)]);
+    assert_eq!(h.inner().fade.unwrap().length_ms, outro::SHORT_MS);
+}
+
+#[tokio::test]
+async fn songs_you_ask_for_dont_wait_behind_the_24_7_radio() {
+    let mut h = Harness::new();
+    h.engine.keep_going(songs(1..=9));
+    h.playing(0);
+    h.calls(0);
+    let added = h.engine.enqueue(songs(20..=21), false);
+    assert!(added.started);
+    assert_eq!(h.calls(0), [Call::Load(20, true, 0)]);
+    assert_eq!(h.engine.snapshot().upcoming, 1);
+    // The next ones wait their turn as usual.
+    h.playing(0);
+    assert!(!h.engine.enqueue(songs(22..=22), false).started);
+    assert!(h.calls(0).is_empty());
+}
+
+#[tokio::test]
+async fn songs_skipped_early_are_remembered() {
+    let mut h = Harness::new();
+    h.engine.enqueue(songs(1..=3), false);
+    let id = song(1, "").base62();
+    h.playing(0);
+    h.inner().clock.run_from(20_000);
+    h.engine.skip(1);
+    // Past the middle it's no judgement on the song.
+    h.playing(0);
+    h.inner().clock.run_from(150_000);
+    h.engine.skip(1);
+    for _ in 0..100 {
+        if !h.store.load_skips().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let skips = h.store.load_skips();
+    assert_eq!(skips.len(), 1);
+    assert_eq!(skips[&id].times, 1);
 }
 
 #[tokio::test]
@@ -492,8 +568,9 @@ async fn history_keeps_songs_you_listened_to_and_drops_skips() {
     h.playing(0);
     h.engine.skip(1);
 
-    // History is written in the background; give it a moment.
-    for _ in 0..50 {
+    // History is written in the background; give it a moment, a longer one
+    // on a busy computer.
+    for _ in 0..500 {
         if !h.store.recent_history(10).is_empty() {
             break;
         }

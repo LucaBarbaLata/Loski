@@ -9,6 +9,9 @@
         .\loski stop       Stop Loski (it leaves voice first)
         .\loski restart    Restart Loski
         .\loski update     Get the latest code and image from GitHub, then restart
+                           once nobody's in Loski's call (update now: right away)
+        .\loski rollback   Go back to the version before the last update (rollback
+                           3.0.0: to that release); run it again to undo
         .\loski build      Build Loski from this folder instead, then restart
         .\loski logs       Follow the live log (Ctrl+C to stop watching)
         .\loski logs files Open the folder with the saved daily logs
@@ -142,7 +145,8 @@ function Wait-Ready([datetime]$Since) {
 
 # The image docker-compose.yml runs (the one GitHub Actions publishes).
 function Get-Image {
-    $images = docker compose config --images 2>$null
+    # Named, since with the graphics-card voice on there are two images.
+    $images = docker compose config --images loski 2>$null
     return "$($images | Select-Object -First 1)".Trim()
 }
 
@@ -160,6 +164,56 @@ function Update-Image {
     if ($LASTEXITCODE -eq 0) { return $true }
     Write-Problem "Couldn't download it (see above), so building it from this folder instead."
     return $false
+}
+
+# Where the version before the last update is kept, for .\loski rollback.
+function Get-PreviousImage {
+    return ((Get-Image) -replace ':[^:/]+$', '') + ':previous'
+}
+
+# The image Loski runs now: its container's, or else the one it would start.
+function Get-CurrentImageId {
+    $id = docker inspect -f '{{.Image}}' $Container 2>$null
+    if ($LASTEXITCODE -eq 0 -and "$id".Trim()) { return "$id".Trim() }
+    $id = docker image inspect -f '{{.Id}}' (Get-Image) 2>$null
+    if ($LASTEXITCODE -eq 0) { return "$id".Trim() }
+    return ''
+}
+
+# Keeps the version running now, so an update can be undone.
+function Save-Previous {
+    $id = Get-CurrentImageId
+    if ($id) { docker tag $id (Get-PreviousImage) }
+}
+
+# The container already runs the newest image there is here.
+function Test-UpToDate {
+    $running = docker inspect -f '{{.Image}}' $Container 2>$null
+    if ($LASTEXITCODE -ne 0) { return $false }
+    $latest = docker image inspect -f '{{.Id}}' (Get-Image) 2>$null
+    return $LASTEXITCODE -eq 0 -and "$running".Trim() -eq "$latest".Trim()
+}
+
+# How many people are in Loski's call, or -1 when Loski can't say (it's
+# stopped, or it's a version from before 3.1).
+function Get-Listeners {
+    if (-not (Test-Running)) { return -1 }
+    $out = docker exec $Container loski health listeners 2>$null
+    if ($LASTEXITCODE -ne 0) { return -1 }
+    $count = 0
+    if ([int]::TryParse("$out".Trim(), [ref]$count)) { return $count }
+    return -1
+}
+
+# Waits until nobody's in Loski's call, so an update doesn't cut the music.
+function Wait-EmptyCall {
+    $listeners = Get-Listeners
+    if ($listeners -le 0) { return }
+    $people = if ($listeners -eq 1) { '1 person is' } else { "$listeners people are" }
+    Write-Step "$people in Loski's call: the new version starts once the call is empty"
+    Write-Done 'Ctrl+C stops waiting (Loski then updates the next time it starts). .\loski update now goes ahead.'
+    while ((Get-Listeners) -gt 0) { Start-Sleep -Seconds 20 }
+    Write-Done 'The call is empty.'
 }
 
 # Hyper-V now and then sets aside a block of ports that includes Loski's
@@ -242,12 +296,64 @@ switch ($Command) {
                 exit 1
             }
         }
-        $build = -not (Update-Image)
-        if (-not (Start-Loski -Build:$build)) { exit 1 }
+        elseif (Test-Path -LiteralPath '.installed') {
+            # Put here by scripts\install.ps1, without git.
+            Write-Step "Getting the latest of Loski's files"
+            & (Join-Path $PSScriptRoot 'install.ps1') -Update
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+        }
+        Save-Previous
+        # Downloaded (or built) first, while the music keeps playing.
+        if (-not (Update-Image)) {
+            Write-Step 'Building Loski from this folder (a few minutes the first time)'
+            docker compose build loski
+            if ($LASTEXITCODE -ne 0) {
+                Write-Problem 'The build failed (see above). Loski carries on as it was.'
+                exit 1
+            }
+        }
+        if (Test-UpToDate) {
+            Write-Done 'Loski is already up to date.'
+        }
+        elseif ($Option -ne 'now') {
+            Wait-EmptyCall
+        }
+        if (-not (Start-Loski)) { exit 1 }
+    }
+
+    'rollback' {
+        if (-not (Test-Env) -or -not (Start-Docker)) { exit 1 }
+        $image = Get-Image
+        $previous = Get-PreviousImage
+        if ($Option) {
+            $version = $Option.TrimStart('v')
+            $target = ($image -replace ':[^:/]+$', '') + ":$version"
+            Write-Step "Downloading Loski $version"
+            docker pull $target
+            if ($LASTEXITCODE -ne 0) {
+                Write-Problem "Couldn't download $version (see above). The versions are at https://github.com/LucaBarbaLata/Loski/releases"
+                exit 1
+            }
+        }
+        else {
+            docker image inspect $previous *> $null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Problem "There's no earlier version here yet: updates keep one from now on. To go to a release, name it, like: .\loski rollback 3.0.0"
+                exit 1
+            }
+            $target = $previous
+        }
+        # Swapped, so running it again undoes it.
+        $current = Get-CurrentImageId
+        docker tag $target $image
+        if ($current) { docker tag $current $previous }
+        if (-not (Start-Loski)) { exit 1 }
+        Write-Done 'Run .\loski rollback again to undo this; .\loski update brings the newest version back.'
     }
 
     'build' {
         if (-not (Test-Env) -or -not (Start-Docker)) { exit 1 }
+        Save-Previous
         if (-not (Start-Loski -Build)) { exit 1 }
     }
 
@@ -303,7 +409,8 @@ switch ($Command) {
         if (Test-Path -LiteralPath '.env') { $items += '.env' }
         Write-Step "Saving your history, mixes, settings and logins to $file"
         # The logs stay behind; they're only for looking back on this computer.
-        tar -czf $file --exclude 'data/logs' --exclude '*.tmp' @items
+        # So do the voices, which Loski downloads again.
+        tar -czf $file --exclude 'data/logs' --exclude 'data/voices' --exclude '*.tmp' @items
         if ($LASTEXITCODE -ne 0) {
             Write-Problem 'The backup failed (see above).'
             exit 1

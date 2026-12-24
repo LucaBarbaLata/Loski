@@ -9,7 +9,6 @@ use std::{
 use anyhow::Result;
 use librespot_core::{SpotifyId, SpotifyUri};
 use parking_lot::Mutex;
-use rand::seq::SliceRandom;
 use twilight_interactions::command::{
     AutocompleteValue, CommandModel, CommandOption, CreateCommand, CreateOption,
 };
@@ -28,8 +27,12 @@ use super::{
     oops,
 };
 use crate::{
-    spotify::{Lookup, MAX_TRACKS_PER_REQUEST, Resolved, library::PlaylistRef, parse_lookup},
+    spotify::{
+        Lookup, MAX_TRACKS_PER_REQUEST, Resolved, auth::now_unix, library::PlaylistRef,
+        parse_lookup,
+    },
     store::Store,
+    taste,
     track::TrackInfo,
     util::escape_md,
 };
@@ -54,7 +57,7 @@ pub struct RadioComplete {
 #[derive(CommandModel, CreateCommand)]
 #[command(name = "liked", desc = "Play your Liked Songs")]
 pub struct LikedCmd {
-    /// Shuffle them (on unless you turn it off)
+    /// Shuffle them, instead of starting with the newest
     shuffle: Option<bool>,
     /// Your own Liked Songs, or the songs friends liked on the panel
     from: Option<LikedFrom>,
@@ -198,7 +201,7 @@ async fn radio_seed(core: &Core, song: Option<&str>) -> Result<(TrackInfo, bool)
             .first()
             .cloned()
             .ok_or_else(|| oops("I couldn't find that song."))?,
-        lookup @ (Lookup::Track(_) | Lookup::ShortLink(_)) => core
+        lookup @ (Lookup::Track(_) | Lookup::ShortLink(_) | Lookup::Elsewhere(_)) => core
             .spotify
             .resolve(lookup)
             .await
@@ -214,6 +217,17 @@ async fn radio_seed(core: &Core, song: Option<&str>) -> Result<(TrackInfo, bool)
     Ok((track, true))
 }
 
+/// Spotify's radio for a song, without the ones you keep skipping, and how
+/// many of those there were.
+async fn station(core: &Core, store: &Store, seed: &TrackInfo) -> Result<(Vec<TrackInfo>, usize)> {
+    let mut tracks = core.spotify.radio(seed).await?.tracks;
+    let left_out = taste::leave_out_skipped(&mut tracks, &store.load_skips(), now_unix());
+    if left_out > 0 {
+        tracing::debug!("left {left_out} often skipped songs out of the radio");
+    }
+    Ok((tracks, left_out))
+}
+
 pub async fn radio(ix: &Ix, cmd: RadioCmd) -> Result<()> {
     let app = &ix.app;
     let core = app.core()?;
@@ -223,9 +237,7 @@ pub async fn radio(ix: &Ix, cmd: RadioCmd) -> Result<()> {
         app.ui.asked_from(channel);
     }
     let (seed, play_seed) = radio_seed(&core, cmd.song.as_deref()).await?;
-    let station = core
-        .spotify
-        .radio(&seed)
+    let (songs, left_out) = station(&core, &app.store, &seed)
         .await
         .map_err(|e| oops(format!("Hmm, {e}")))?;
     commands::join_target(app, &core, target).await?;
@@ -233,13 +245,18 @@ pub async fn radio(ix: &Ix, cmd: RadioCmd) -> Result<()> {
     if play_seed {
         core.engine.play_now(vec![seed.clone()]);
     }
-    let count = station.tracks.len();
-    core.engine.replace_upcoming(station.tracks);
-    let text = format!(
+    let count = songs.len();
+    core.engine.replace_upcoming(songs);
+    let mut text = format!(
         "**{}** radio: {count} similar songs lined up after {}.",
         escape_md(&seed.title),
         if play_seed { "it" } else { "this one" }
     );
+    match left_out {
+        0 => {}
+        1 => text.push_str("\n-# Left out a song you keep skipping."),
+        n => text.push_str(&format!("\n-# Left out {n} songs you keep skipping.")),
+    }
     let card = cards::toast(
         &app.icons,
         &text,
@@ -269,26 +286,52 @@ pub async fn radio_to_keep_going(core: &Core, store: &Store) -> Result<usize> {
                 .ok_or_else(|| oops("Spotify couldn't find the last song you played."))?
         }
     };
-    let station = core.spotify.radio(&seed).await?;
-    let count = station.tracks.len();
-    core.engine.replace_upcoming(station.tracks);
+    let (songs, _) = station(core, store, &seed).await?;
+    let count = songs.len();
+    core.engine.keep_going(songs);
     Ok(count)
 }
 
 /// Radio from the song that just played, for the panel's buttons.
-pub async fn radio_from_current(core: &Core) -> Result<usize> {
+pub async fn radio_from_current(core: &Core, store: &Store) -> Result<usize> {
     let seed = core
         .engine
         .current_track()
         .ok_or_else(|| oops("There's no song to start a radio from."))?;
-    let station = core
-        .spotify
-        .radio(&seed)
+    let (songs, _) = station(core, store, &seed)
         .await
         .map_err(|e| oops(format!("Hmm, {e}")))?;
-    let count = station.tracks.len();
-    core.engine.replace_upcoming(station.tracks);
+    let count = songs.len();
+    core.engine.replace_upcoming(songs);
     Ok(count)
+}
+
+/// "Something like Numb": songs similar to the one `query` finds, from now
+/// on, without that song itself. Returns the song they're like, and how many
+/// there are.
+pub(super) async fn radio_like(
+    core: &Core,
+    store: &Store,
+    query: &str,
+) -> Result<(TrackInfo, usize)> {
+    let seed = commands::search(core, query)
+        .await
+        .map_err(|e| oops(format!("search failed: {e}")))?
+        .first()
+        .cloned()
+        .ok_or_else(|| oops(format!("I couldn't find \"{query}\".")))?;
+    let (mut songs, _) = station(core, store, &seed)
+        .await
+        .map_err(|e| oops(format!("Hmm, {e}")))?;
+    songs.retain(|song| song.id != seed.id);
+    if songs.is_empty() {
+        return Err(oops(format!("I couldn't find songs like \"{query}\".")));
+    }
+    let count = songs.len();
+    let rest = songs.split_off(1);
+    core.engine.play_now(songs);
+    core.engine.replace_upcoming(rest);
+    Ok((seed, count))
 }
 
 pub async fn liked(ix: &Ix, cmd: LikedCmd) -> Result<()> {
@@ -299,15 +342,19 @@ pub async fn liked(ix: &Ix, cmd: LikedCmd) -> Result<()> {
     if let Some(channel) = ix.channel_id {
         app.ui.asked_from(channel);
     }
-    let shuffle = cmd.shuffle.unwrap_or(true);
+    // In the order Spotify shows them, the newest first.
+    let shuffle = cmd.shuffle.unwrap_or(false);
     if matches!(cmd.from, Some(LikedFrom::Friends)) {
         return friends_liked(ix, &core, target, shuffle).await;
     }
-    let liked = core
+    let mut liked = core
         .spotify
         .liked_songs(shuffle)
         .await
         .map_err(|e| oops(format!("Hmm, {e}")))?;
+    if shuffle {
+        core.engine.shuffle_tracks(&mut liked.tracks);
+    }
     let note = liked.truncated.then(|| {
         if shuffle {
             "A random 500 of your liked songs.".to_string()
@@ -336,7 +383,7 @@ async fn friends_liked(
     shuffle: bool,
 ) -> Result<()> {
     let app = &ix.app;
-    let mut uris: Vec<SpotifyUri> = friends::friends_liked(app)
+    let uris: Vec<SpotifyUri> = friends::friends_liked(app)
         .iter()
         .filter_map(|uri| SpotifyId::from_base62(uri.rsplit(':').next()?).ok())
         .map(|id| SpotifyUri::Track { id })
@@ -347,13 +394,13 @@ async fn friends_liked(
             "Your friends haven't liked anything yet. Anyone in the call can press ♥ on the panel.",
         ));
     }
-    if shuffle {
-        uris.shuffle(&mut rand::rng());
-    }
-    let resolved = core
+    let mut resolved = core
         .spotify
         .load_tracks(uris, "songs your **friends liked**".to_string())
         .await;
+    if shuffle {
+        core.engine.shuffle_tracks(&mut resolved.tracks);
+    }
     let card = commands::enqueue(
         app,
         core,
@@ -395,7 +442,7 @@ pub async fn playlist(ix: &Ix, cmd: PlaylistCmd) -> Result<()> {
         .map_err(|e| oops(format!("Hmm, {e}")))?
         .ok_or_else(|| oops("I couldn't open that playlist."))?;
     if cmd.shuffle.unwrap_or(false) {
-        resolved.tracks.shuffle(&mut rand::rng());
+        core.engine.shuffle_tracks(&mut resolved.tracks);
     }
     let note = resolved
         .truncated
@@ -416,6 +463,18 @@ pub async fn playlist(ix: &Ix, cmd: PlaylistCmd) -> Result<()> {
 /// One of your playlists by its name, and its songs: for "play my
 /// playlist …".
 pub(super) async fn my_playlist(core: &Core, name: &str) -> Result<(String, Resolved)> {
+    let (id, name) = playlist_named(core, name).await?;
+    let resolved = core
+        .spotify
+        .resolve(Lookup::Playlist(id))
+        .await
+        .map_err(|e| oops(format!("Hmm, {e}")))?
+        .ok_or_else(|| oops("I couldn't open that playlist."))?;
+    Ok((name, resolved))
+}
+
+/// The id and full name of one of your playlists.
+pub(super) async fn playlist_named(core: &Core, name: &str) -> Result<(SpotifyId, String)> {
     let list = my_playlists(core).await?;
     let found = find_playlist(&list, name).ok_or_else(|| {
         oops(format!(
@@ -423,24 +482,27 @@ pub(super) async fn my_playlist(core: &Core, name: &str) -> Result<(String, Reso
             escape_md(name)
         ))
     })?;
-    let resolved = core
-        .spotify
-        .resolve(Lookup::Playlist(found.id))
-        .await
-        .map_err(|e| oops(format!("Hmm, {e}")))?
-        .ok_or_else(|| oops("I couldn't open that playlist."))?;
-    Ok((found.name.clone(), resolved))
+    Ok((found.id, found.name.clone()))
 }
 
-/// The first Spotify link or URI in some text.
-pub fn find_spotify_link(text: &str) -> Option<String> {
-    text.split(|c: char| c.is_whitespace() || "<>()[]\"'".contains(c))
-        .map(|token| token.trim_end_matches(['.', ',', '!', '?', ';', ':']))
+/// The first link in some text that Loski can play: Spotify's own first,
+/// then the other services'.
+pub fn find_link(text: &str) -> Option<String> {
+    let tokens = || {
+        text.split(|c: char| c.is_whitespace() || "<>()[]\"'".contains(c))
+            .map(|token| token.trim_end_matches(['.', ',', '!', '?', ';', ':']))
+    };
+    tokens()
         .find(|token| {
             token.contains("open.spotify.com/")
                 || token.contains("spotify.link/")
                 || token.contains("spotify.app.link/")
                 || token.starts_with("spotify:")
+        })
+        .or_else(|| {
+            tokens().find(
+                |token| matches!(parse_lookup(token), Lookup::Elsewhere(link) if link.can_open()),
+            )
         })
         .map(str::to_string)
 }
@@ -463,19 +525,29 @@ pub async fn message_command(ix: &Ix, data: CommandData) -> Result<()> {
             text.push_str(url);
         }
     }
-    let link = find_spotify_link(&text)
-        .ok_or_else(|| oops("That message doesn't have a Spotify link."))?;
+    let link = find_link(&text).ok_or_else(|| {
+        oops(
+            "That message doesn't have a link I can play: Spotify, YouTube, Apple Music, Deezer, \
+             SoundCloud or TikTok.",
+        )
+    })?;
 
     ix.defer().await?;
     if let Some(channel) = ix.channel_id {
         app.ui.asked_from(channel);
     }
-    let resolved = core
-        .spotify
-        .resolve(parse_lookup(&link))
-        .await
-        .map_err(|e| oops(format!("Hmm, {e}")))?
-        .ok_or_else(|| oops("That link doesn't point to a song, album, playlist or artist."))?;
+    let resolved = match parse_lookup(&link) {
+        Lookup::Elsewhere(link) => match commands::open_elsewhere(ix, &core, &link).await? {
+            Some(resolved) => resolved,
+            None => return Ok(()),
+        },
+        lookup => core
+            .spotify
+            .resolve(lookup)
+            .await
+            .map_err(|e| oops(format!("Hmm, {e}")))?
+            .ok_or_else(|| oops("That link doesn't point to a song, album, playlist or artist."))?,
+    };
     let placement = if is_queue_menu(&data.name) {
         Placement::End
     } else {
@@ -502,23 +574,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_spotify_links_in_chat_messages() {
+    fn finds_links_in_chat_messages() {
         assert_eq!(
-            find_spotify_link(
+            find_link(
                 "listen to this https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=abc!"
             )
             .as_deref(),
             Some("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=abc")
         );
         assert_eq!(
-            find_spotify_link("<https://spotify.link/AbCd>").as_deref(),
+            find_link("<https://spotify.link/AbCd>").as_deref(),
             Some("https://spotify.link/AbCd")
         );
         assert_eq!(
-            find_spotify_link("uri: spotify:album:4uLU6hMCjMI75M1A2tKUQC.").as_deref(),
+            find_link("uri: spotify:album:4uLU6hMCjMI75M1A2tKUQC.").as_deref(),
             Some("spotify:album:4uLU6hMCjMI75M1A2tKUQC")
         );
-        assert!(find_spotify_link("no music here https://youtube.com/watch").is_none());
+        // Spotify's own link wins over another service's before it.
+        let both =
+            "https://youtu.be/kXYiU_JCYtU or https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC";
+        assert!(find_link(both).unwrap().contains("spotify"));
+        assert_eq!(
+            find_link("tune: (https://youtu.be/kXYiU_JCYtU)!").as_deref(),
+            Some("https://youtu.be/kXYiU_JCYtU")
+        );
+        assert_eq!(find_link("https://example.org/song"), None);
+        assert!(find_link("no music here https://youtube.com/watch").is_none());
     }
 
     #[test]

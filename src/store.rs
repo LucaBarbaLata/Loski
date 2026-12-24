@@ -11,12 +11,52 @@ use std::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::taste::Skips;
+
+/// How one song goes into the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Crossfade {
+    /// Back to back, without a gap.
+    Off,
+    /// Over this many seconds.
+    Secs(u8),
+    /// Over as long as the end of the song calls for (see `engine::outro`).
+    Auto,
+}
+
+impl Crossfade {
+    /// As the menu in /settings knows it: "0", "6" or "auto".
+    pub fn key(self) -> String {
+        match self {
+            Crossfade::Off => "0".to_string(),
+            Crossfade::Secs(secs) => secs.to_string(),
+            Crossfade::Auto => "auto".to_string(),
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "auto" => Some(Crossfade::Auto),
+            secs => Some(Self::from_secs(secs.parse().ok()?)),
+        }
+    }
+
+    pub fn from_secs(secs: u8) -> Self {
+        match secs {
+            0 => Crossfade::Off,
+            secs => Crossfade::Secs(secs.min(12)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub volume: u8,
     pub crossfade_secs: u8,
-    /// Set with /normalize; falls back to NORMALISE in .env.
+    /// The length is picked for each song; `crossfade_secs` waits meanwhile.
+    pub crossfade_auto: bool,
+    /// Set in /settings; falls back to NORMALISE in .env.
     pub normalise: Option<bool>,
 }
 
@@ -25,7 +65,27 @@ impl Default for Settings {
         Self {
             volume: 70,
             crossfade_secs: 0,
+            crossfade_auto: false,
             normalise: None,
+        }
+    }
+}
+
+impl Settings {
+    pub fn crossfade(&self) -> Crossfade {
+        if self.crossfade_auto {
+            Crossfade::Auto
+        } else {
+            Crossfade::from_secs(self.crossfade_secs)
+        }
+    }
+
+    pub fn set_crossfade(&mut self, crossfade: Crossfade) {
+        self.crossfade_auto = crossfade == Crossfade::Auto;
+        match crossfade {
+            Crossfade::Off => self.crossfade_secs = 0,
+            Crossfade::Secs(secs) => self.crossfade_secs = secs,
+            Crossfade::Auto => {}
         }
     }
 }
@@ -64,6 +124,8 @@ pub struct Prefs {
     /// Co-DJs can add songs, but not control playback.
     pub djs_queue_only: bool,
     pub vote_skip_off: bool,
+    /// Where the weekly leaderboard goes up (guild, channel); off without one.
+    pub board_in: Option<(u64, u64)>,
     /// Voice commands (beta) are on.
     pub voice: bool,
     /// Who said yes to voice commands (Discord user ids).
@@ -74,8 +136,11 @@ pub struct Prefs {
     pub talk_voice: Option<String>,
     /// Other names Loski answers to in voice commands.
     pub voice_names: Vec<String>,
-    /// The speech model picked for voice commands (see `speech::MODELS`).
+    /// The speech model picked for voice commands (see `speech::MODELS`);
+    /// without one, Loski picks what suits the computer.
     pub voice_model: Option<String>,
+    /// What it picked.
+    pub voice_auto: Option<String>,
 }
 
 /// One song you listened to. Entries from before listening time was
@@ -101,6 +166,12 @@ pub struct HistoryEntry {
     /// The friend who asked for it with /request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<u64>,
+    /// You weren't in the call yourself; friends were.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_you: bool,
+    /// The server it played in. Unknown for songs from before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guild: Option<u64>,
 }
 
 impl HistoryEntry {
@@ -152,6 +223,30 @@ impl Mix {
     pub fn duration_ms(&self) -> u64 {
         self.tracks.iter().map(|t| t.duration_ms as u64).sum()
     }
+}
+
+/// Music, a sound and a volume started together, saved with `/scene save`.
+/// What's left out isn't touched when it starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scene {
+    pub name: String,
+    #[serde(default)]
+    pub music: Option<SceneMusic>,
+    #[serde(default)]
+    pub shuffle: bool,
+    /// A filter's key.
+    #[serde(default)]
+    pub sound: Option<String>,
+    #[serde(default)]
+    pub volume: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneMusic {
+    /// "liked", "mix:NAME" or a Spotify URI.
+    pub uri: String,
+    /// How it's shown, like "the playlist **Gym**".
+    pub name: String,
 }
 
 pub struct Store {
@@ -273,6 +368,27 @@ impl Store {
             .collect()
     }
 
+    /// The songs that keep getting skipped.
+    pub fn load_skips(&self) -> Skips {
+        fs::read_to_string(self.dir.join("skips.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// Changes the skips, and saves them if `change` says there's a point.
+    pub fn update_skips(&self, change: impl FnOnce(&mut Skips) -> bool) {
+        let _guard = self.write_lock.lock();
+        let mut skips = self.load_skips();
+        if !change(&mut skips) {
+            return;
+        }
+        let json = serde_json::to_string(&skips).expect("skips serialize");
+        if let Err(e) = write_atomic(&self.dir.join("skips.json"), json.as_bytes()) {
+            tracing::warn!("could not save a skip: {e}");
+        }
+    }
+
     /// Newest first.
     pub fn load_mixes(&self) -> Vec<Mix> {
         fs::read_to_string(self.dir.join("mixes.json"))
@@ -285,6 +401,19 @@ impl Store {
         let _guard = self.write_lock.lock();
         let json = serde_json::to_string_pretty(mixes).expect("mixes serialize");
         write_atomic(&self.dir.join("mixes.json"), json.as_bytes())
+    }
+
+    pub fn load_scenes(&self) -> Vec<Scene> {
+        fs::read_to_string(self.dir.join("scenes.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_scenes(&self, scenes: &[Scene]) -> std::io::Result<()> {
+        let _guard = self.write_lock.lock();
+        let json = serde_json::to_string_pretty(scenes).expect("scenes serialize");
+        write_atomic(&self.dir.join("scenes.json"), json.as_bytes())
     }
 
     pub fn append_likes(&self, likes: &[Like]) {

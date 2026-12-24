@@ -1,5 +1,8 @@
+mod answers;
+mod badges;
 mod blend;
 mod cards;
+mod checkup;
 mod commands;
 mod components;
 mod customize;
@@ -8,6 +11,7 @@ mod hearing;
 mod help;
 mod icons;
 mod interact;
+mod leaderboard;
 mod library;
 mod login;
 mod lyrics;
@@ -17,6 +21,7 @@ mod panel;
 mod profile;
 mod recap;
 mod requests;
+mod scenes;
 mod settings;
 mod sound;
 mod stats;
@@ -376,9 +381,11 @@ pub async fn run(cfg: Arc<Config>, claim: Option<String>) -> Result<()> {
     tokio::spawn(profile::sync(app.clone()));
     tokio::spawn(hearing::run(app.clone(), heard));
     tokio::spawn(hearing::wake(app.clone()));
+    tokio::spawn(hearing::keep_ready(app.clone()));
     tokio::spawn(hearing::keep_talking(app.clone()));
     tokio::spawn(updates::check_loop(app.clone()));
     tokio::spawn(init_core(app.clone()));
+    tokio::spawn(room_for_health(app.clone()));
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -399,6 +406,7 @@ pub async fn run(cfg: Arc<Config>, claim: Option<String>) -> Result<()> {
                         continue;
                     }
                 };
+                crate::health::gateway_heard();
                 if matches!(event, Event::GatewayHeartbeatAck) {
                     *app.ping.lock() = shard.latency().recent().first().copied();
                 }
@@ -499,7 +507,12 @@ async fn init_core(app: Arc<App>) {
                 welcome_once(&app).await;
                 tokio::spawn(stats::recap_loop(app.clone()));
                 tokio::spawn(blend::blend_loop(app.clone()));
+                tokio::spawn(leaderboard::board_loop(app.clone()));
                 tokio::spawn(milestones::milestone_loop(app.clone()));
+                tokio::spawn(checkup::clock_loop(app.clone()));
+                if let Some(core) = app.core.get() {
+                    tokio::spawn(checkup::checkup_loop(app.clone(), core.clone()));
+                }
                 return;
             }
             Err(e) => {
@@ -645,6 +658,19 @@ async fn ask_owner_to_log_in(app: &App) {
         "Spotify login needed. Open {url} in your browser on this computer, or use the buttons in the DM Loski sent you (from anywhere)."
     );
     login::dm(app, login::FIRST).await;
+}
+
+/// Keeps the health file's "who's in the call" current, so `loski update`
+/// can wait for an empty call.
+async fn room_for_health(app: Arc<App>) {
+    loop {
+        let playing = app
+            .core
+            .get()
+            .is_some_and(|core| core.engine.snapshot().status == crate::engine::Status::Playing);
+        crate::health::set_room(friends::listeners(&app).len(), playing);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 }
 
 /// While follow mode is on, mirrors what your Spotify is playing.

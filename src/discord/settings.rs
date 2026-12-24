@@ -25,7 +25,11 @@ use super::{
     interact::Ix,
     oops, panel, sound, voice,
 };
-use crate::{banner::Style, config::AudioBitrate, store::Prefs};
+use crate::{
+    banner::Style,
+    config::AudioBitrate,
+    store::{Crossfade, Prefs},
+};
 
 #[derive(CommandModel, CreateCommand)]
 #[command(
@@ -105,7 +109,7 @@ pub struct SettingsView {
     pub staying_in: Option<Id<ChannelMarker>>,
     pub leave_after: Duration,
     pub idle_leave: Duration,
-    pub crossfade_secs: u8,
+    pub crossfade: Crossfade,
     pub normalise: bool,
     pub bitrate: AudioBitrate,
     pub timezone: String,
@@ -125,7 +129,7 @@ impl SettingsView {
                 .and_then(|(_, channel)| Id::new_checked(channel)),
             leave_after: app.leave_after(),
             idle_leave: app.idle_leave(),
-            crossfade_secs: core.map_or(0, |c| c.engine.crossfade()),
+            crossfade: core.map_or(Crossfade::Off, |c| c.engine.crossfade()),
             normalise: core.map_or(app.cfg.normalise, |c| c.engine.normalise()),
             bitrate: app.bitrate(),
             timezone: app.timezone().name().to_string(),
@@ -322,7 +326,11 @@ pub fn settings_card(icons: &Icons, view: &SettingsView) -> Component {
         ),
     ]);
 
-    let crossfade_options = with_current(&CROSSFADES, view.crossfade_secs)
+    let current_secs = match view.crossfade {
+        Crossfade::Secs(secs) => secs,
+        Crossfade::Off | Crossfade::Auto => 0,
+    };
+    let mut crossfade_options: Vec<_> = with_current(&CROSSFADES, current_secs)
         .into_iter()
         .map(|secs| match secs {
             0 => described(
@@ -337,6 +345,14 @@ pub fn settings_card(icons: &Icons, view: &SettingsView) -> Component {
             ),
         })
         .collect();
+    crossfade_options.insert(
+        1,
+        described(
+            "Crossfade automatic",
+            "auto",
+            "Short after an abrupt end, long when a song fades out",
+        ),
+    );
     let current_kbps = match view.bitrate {
         AudioBitrate::Auto => 0,
         AudioBitrate::Fixed(bits) => (bits / 1000) as u32,
@@ -372,7 +388,7 @@ pub fn settings_card(icons: &Icons, view: &SettingsView) -> Component {
             "Crossfade",
             false,
             crossfade_options,
-            &view.crossfade_secs.to_string(),
+            &view.crossfade.key(),
         ),
         menu(
             "loski:set:level",
@@ -467,8 +483,8 @@ pub async fn change(ix: &Ix, key: &str, value: Option<&str>) -> Result<()> {
         }
         "xfade" => {
             let core = app.core()?;
-            if let Some(secs) = number() {
-                core.engine.set_crossfade(secs.min(12) as u8);
+            if let Some(crossfade) = value.and_then(Crossfade::from_key) {
+                core.engine.set_crossfade(crossfade);
             }
         }
         "level" => {

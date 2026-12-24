@@ -1,4 +1,4 @@
-//! Sound commands: /filter, /sleep and /normalize, and the "My sound" EQ card.
+//! Sound commands: /filter and /sleep, and the "My sound" EQ card.
 
 use std::time::Duration;
 
@@ -34,12 +34,22 @@ pub enum FilterChoice {
     Slowed,
     #[option(name = "8D (use headphones)", value = "8d")]
     EightD,
+    #[option(name = "Lo-fi (worn record)", value = "lofi")]
+    LoFi,
+    #[option(name = "Vaporwave (slow, hazy)", value = "vaporwave")]
+    Vaporwave,
+    #[option(name = "Underwater", value = "underwater")]
+    Underwater,
+    #[option(name = "Phone speaker", value = "phone")]
+    Phone,
+    #[option(name = "Concert hall", value = "hall")]
+    ConcertHall,
     #[option(name = "My sound (your own EQ, from /settings)", value = "mine")]
     Mine,
 }
 
 impl FilterChoice {
-    fn filter(&self, eq: [i8; 5]) -> Filter {
+    pub(super) fn filter(&self, eq: [i8; 5]) -> Filter {
         match self {
             FilterChoice::Off => Filter::Off,
             FilterChoice::Bass => Filter::BassBoost,
@@ -48,6 +58,11 @@ impl FilterChoice {
             FilterChoice::Nightcore => Filter::Nightcore,
             FilterChoice::Slowed => Filter::Slowed,
             FilterChoice::EightD => Filter::EightD,
+            FilterChoice::LoFi => Filter::LoFi,
+            FilterChoice::Vaporwave => Filter::Vaporwave,
+            FilterChoice::Underwater => Filter::Underwater,
+            FilterChoice::Phone => Filter::Phone,
+            FilterChoice::ConcertHall => Filter::ConcertHall,
             FilterChoice::Mine => Filter::Mine(eq),
         }
     }
@@ -56,7 +71,7 @@ impl FilterChoice {
 #[derive(CommandModel, CreateCommand)]
 #[command(
     name = "filter",
-    desc = "Change how the music sounds: bass boost, nightcore, 8D and more"
+    desc = "Change how the music sounds: bass boost, lo-fi, nightcore, 8D and more"
 )]
 pub struct FilterCmd {
     /// The sound you want
@@ -91,16 +106,6 @@ pub enum SleepChoice {
 pub struct SleepCmd {
     /// When to stop
     when: SleepChoice,
-}
-
-#[derive(CommandModel, CreateCommand)]
-#[command(
-    name = "normalize",
-    desc = "Turn volume levelling between songs on or off"
-)]
-pub struct NormalizeCmd {
-    /// Level songs to a similar loudness, like Spotify's own setting
-    on: Option<bool>,
 }
 
 pub async fn filter(ix: &Ix, cmd: FilterCmd) -> Result<()> {
@@ -149,30 +154,6 @@ pub async fn sleep(ix: &Ix, cmd: SleepCmd) -> Result<()> {
             engine.sleep_in(minutes(mins));
             let end = crate::spotify::auth::now_unix() + mins as i64 * 60;
             format!("🌙 Sleep timer set. I'll fade out and leave <t:{end}:R>.")
-        }
-    };
-    ix.reply_temp(vec![cards::info(&ix.app.icons, &text)], SHORT_SECS)
-        .await
-}
-
-pub async fn normalize(ix: &Ix, cmd: NormalizeCmd) -> Result<()> {
-    let core = ix.app.core()?;
-    let engine = &core.engine;
-    let text = match cmd.on {
-        None => format!(
-            "Volume levelling is **{}**.",
-            if engine.normalise() { "on" } else { "off" }
-        ),
-        Some(on) => {
-            let changed = engine.set_normalise(on);
-            let state = if on { "on" } else { "off" };
-            if changed {
-                format!(
-                    "Volume levelling is **{state}**. Remembered for next time.\n-# Spotify Connect picks it up after I restart."
-                )
-            } else {
-                format!("Volume levelling was already **{state}**.")
-            }
         }
     };
     ix.reply_temp(vec![cards::info(&ix.app.icons, &text)], SHORT_SECS)

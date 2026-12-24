@@ -9,12 +9,15 @@ use image::{RgbImage, imageops::FilterType};
 use crate::{
     banner::{self, Canvas, FONTS, Face, Pen, Rect, WHITE},
     color,
+    stats::Moved,
 };
 
 pub const WIDTH: u32 = 1200;
 pub const HEIGHT: u32 = 675;
 pub const FILENAME: &str = "stats.jpg";
 pub const WRAPPED_FILENAME: &str = "wrapped.jpg";
+pub const PROFILE_FILENAME: &str = "profile.jpg";
+pub const BOARD_FILENAME: &str = "leaderboard.jpg";
 
 const LEFT: f32 = 64.0;
 const LEFT_WIDTH: f32 = 580.0;
@@ -29,11 +32,14 @@ pub struct Song {
     /// "23 plays"
     pub plays: String,
     pub cover: Option<RgbImage>,
+    /// How it moved in the chart since last time.
+    pub moved: Option<Moved>,
 }
 
 pub struct Artist {
     pub name: String,
     pub detail: String,
+    pub moved: Option<Moved>,
 }
 
 pub struct Bar {
@@ -68,6 +74,61 @@ pub struct WrappedPicture {
     pub cover: Option<RgbImage>,
 }
 
+/// One badge on the profile picture.
+pub struct BadgeTile {
+    /// "HOURS"
+    pub label: String,
+    /// "142 hours"
+    pub value: String,
+    /// "108 more to reach 250"
+    pub detail: String,
+    /// The milestone reached (0 for none yet), and the next one.
+    pub reached: u64,
+    pub next: Option<u64>,
+    /// How far along to the next one, from 0 to 1.
+    pub progress: f32,
+}
+
+/// Someone's profile: who they are, and their badges.
+pub struct ProfilePicture {
+    /// "LISTENING SINCE OCTOBER 28, 2026"
+    pub kicker: String,
+    pub mark: String,
+    pub name: String,
+    pub subline: String,
+    /// "MOSTLY HIP HOP", across from the kicker.
+    pub aside: String,
+    pub avatar: Option<RgbImage>,
+    /// Their top song's cover, for the backdrop.
+    pub cover: Option<RgbImage>,
+    pub badges: Vec<BadgeTile>,
+}
+
+/// Someone on the leaderboard.
+pub struct BoardPerson {
+    pub name: String,
+    /// "12h 3m"
+    pub time: String,
+    /// Their time next to the first one's, from 0 to 1.
+    pub share: f32,
+    pub avatar: Option<RgbImage>,
+    pub moved: Option<Moved>,
+}
+
+/// A server's week: who listened most, and to what.
+pub struct BoardPicture {
+    /// "LAST WEEK · DEC 14–20"
+    pub kicker: String,
+    pub mark: String,
+    /// Everyone's music together: "31h 12m"
+    pub headline: String,
+    pub subline: String,
+    pub chips: Vec<String>,
+    pub people: Vec<BoardPerson>,
+    pub songs: Vec<Song>,
+    pub artists: Vec<Artist>,
+}
+
 pub struct StatsPicture {
     /// "OCTOBER SO FAR"
     pub kicker: String,
@@ -95,6 +156,11 @@ fn printable(text: &str) -> (&'static Face, String) {
         .filter(|c| c.is_whitespace() || face.display.glyph_id(*c) != GlyphId(0))
         .collect();
     (face, kept.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Whether the pictures' fonts can write any of `text`.
+pub fn writes(text: &str) -> bool {
+    !printable(text).1.is_empty()
 }
 
 fn rgb(color: u32) -> [f32; 3] {
@@ -197,9 +263,10 @@ fn sign(canvas: &mut Canvas, mark: &str) {
     canvas.text(&pen, &mark, RIGHT_END - width, 664.0);
 }
 
-pub fn render(picture: &StatsPicture) -> Vec<u8> {
-    let cover = picture.songs.iter().find_map(|s| s.cover.as_ref());
-    let mut canvas = backdrop(
+/// The backdrop with two panels, for the numbers and for the lists, and the
+/// colour the top song's cover gives them.
+fn two_panels(cover: Option<&RgbImage>) -> (Canvas, [f32; 3]) {
+    let canvas = backdrop(
         cover,
         &[
             Rect {
@@ -219,10 +286,101 @@ pub fn render(picture: &StatsPicture) -> Vec<u8> {
         ],
     );
     let accent = readable(cover.map_or(rgb(0xF2A33A), |c| rgb(color::dominant_of(c))));
+    (canvas, accent)
+}
 
-    draw_summary(&mut canvas, picture);
+/// The weekly leaderboard: everyone's time together and the top listeners
+/// on the left, the songs and artists on the right.
+pub fn render_board(picture: &BoardPicture) -> Vec<u8> {
+    let cover = picture.songs.iter().find_map(|s| s.cover.as_ref());
+    let (mut canvas, accent) = two_panels(cover);
+    draw_summary(
+        &mut canvas,
+        &picture.kicker,
+        &picture.headline,
+        &picture.subline,
+        &picture.chips,
+    );
+    draw_people(&mut canvas, &picture.people, accent);
+    draw_lists(&mut canvas, &picture.songs, &picture.artists, accent);
+    sign(&mut canvas, &picture.mark);
+    canvas.into_jpeg()
+}
+
+/// The top five listeners, each with a bar as long as their time next to
+/// the first one's.
+fn draw_people(canvas: &mut Canvas, people: &[BoardPerson], accent: [f32; 3]) {
+    const HEIGHT: f32 = 42.0;
+    const AVATAR: f32 = 32.0;
+    canvas.text(&kicker_pen(0.72), "TOP LISTENERS", LEFT, 370.0);
+    let end = LEFT + LEFT_WIDTH;
+    for (i, person) in people.iter().take(5).enumerate() {
+        let top = 386.0 + i as f32 * (HEIGHT + 6.0);
+        let baseline = top + 28.5;
+        let rank = Pen::white(&FONTS.bricolage.display, 22.0, 0.45);
+        canvas.text(&rank, &(i + 1).to_string(), LEFT, baseline);
+
+        let bar = Rect {
+            x: LEFT + 30.0,
+            y: top,
+            w: LEFT_WIDTH - 30.0,
+            h: HEIGHT,
+            radius: HEIGHT / 2.0,
+        };
+        canvas.rounded_rect(bar, WHITE, 0.07, 0.0);
+        let filled = Rect {
+            w: (bar.w * person.share.clamp(0.0, 1.0)).max(HEIGHT),
+            ..bar
+        };
+        canvas.rounded_rect(filled, accent, 0.45, 0.0);
+
+        let spot = Rect {
+            x: bar.x + 5.0,
+            y: top + 5.0,
+            w: AVATAR,
+            h: AVATAR,
+            radius: AVATAR / 2.0,
+        };
+        match &person.avatar {
+            Some(img) => {
+                let side = AVATAR as u32;
+                let img = image::imageops::resize(img, side, side, FilterType::Lanczos3);
+                canvas.image_rounded(&img, spot.x, spot.y, spot.radius);
+            }
+            None => canvas.rounded_rect(spot, WHITE, 0.2, 0.0),
+        }
+
+        let time = Pen::white(&FONTS.bricolage.medium, 21.0, 0.95);
+        let time_width = banner::text_width(time.font, time.size, &person.time, 0.0);
+        canvas.text(&time, &person.time, end - 16.0 - time_width, baseline);
+        // Every time gets the same room, so the moves line up.
+        draw_move(canvas, person.moved, end - 134.0, baseline - 1.5);
+
+        let (face, name) = printable(&person.name);
+        let name = if name.is_empty() {
+            "Someone".to_string()
+        } else {
+            name
+        };
+        let pen = Pen::white(&face.medium, 22.0, 1.0);
+        let text_x = spot.x + AVATAR + 12.0;
+        let name = banner::ellipsize(pen.font, pen.size, &name, end - 164.0 - text_x);
+        canvas.text(&pen, &name, text_x, baseline);
+    }
+}
+
+pub fn render(picture: &StatsPicture) -> Vec<u8> {
+    let cover = picture.songs.iter().find_map(|s| s.cover.as_ref());
+    let (mut canvas, accent) = two_panels(cover);
+    draw_summary(
+        &mut canvas,
+        &picture.kicker,
+        &picture.headline,
+        &picture.subline,
+        &picture.chips,
+    );
     draw_chart(&mut canvas, &picture.bars, accent);
-    draw_lists(&mut canvas, picture, accent);
+    draw_lists(&mut canvas, &picture.songs, &picture.artists, accent);
     sign(&mut canvas, &picture.mark);
     canvas.into_jpeg()
 }
@@ -304,12 +462,260 @@ pub fn render_wrapped(picture: &WrappedPicture) -> Vec<u8> {
     canvas.into_jpeg()
 }
 
-fn draw_summary(canvas: &mut Canvas, picture: &StatsPicture) {
-    canvas.text(&kicker_pen(0.72), &picture.kicker, LEFT, 92.0);
+/// "50", "1K", "2.5K": a milestone, short enough for its ring.
+fn short_count(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        _ if n.is_multiple_of(1_000) => format!("{}K", n / 1_000),
+        _ => format!("{:.1}K", n as f64 / 1_000.0),
+    }
+}
+
+/// A ring around (cx, cy), `share` of it (from the top, clockwise) drawn.
+fn ring(
+    canvas: &mut Canvas,
+    (cx, cy): (f32, f32),
+    radius: f32,
+    share: f32,
+    color: [f32; 3],
+    alpha: f32,
+) {
+    const HALF: f32 = 4.0;
+    let turn = share.clamp(0.0, 1.0) * std::f32::consts::TAU;
+    let reach = (radius + HALF + 1.0) as i32;
+    // Where the drawn part ends, for its round cap.
+    let end = (cx + radius * turn.sin(), cy - radius * turn.cos());
+    for py in (cy as i32 - reach)..=(cy as i32 + reach) {
+        for px in (cx as i32 - reach)..=(cx as i32 + reach) {
+            let (dx, dy) = (px as f32 + 0.5 - cx, py as f32 + 0.5 - cy);
+            let angle = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
+            let distance = if angle <= turn {
+                ((dx * dx + dy * dy).sqrt() - radius).abs()
+            } else {
+                let to = |(x, y): (f32, f32)| {
+                    ((px as f32 + 0.5 - x).powi(2) + (py as f32 + 0.5 - y).powi(2)).sqrt()
+                };
+                to(end).min(to((cx, cy - radius)))
+            };
+            canvas.blend(
+                px,
+                py,
+                color,
+                alpha * (HALF + 0.5 - distance).clamp(0.0, 1.0),
+            );
+        }
+    }
+}
+
+/// Someone's profile: their picture, name and numbers, then a badge for
+/// each kind of milestone, with a ring that fills up towards the next.
+pub fn render_profile(picture: &ProfilePicture) -> Vec<u8> {
+    const X: f32 = 84.0;
+    const INNER: f32 = 1032.0;
+    const AVATAR: f32 = 132.0;
+    let mut canvas = backdrop(
+        picture.cover.as_ref(),
+        &[Rect {
+            x: 40.0,
+            y: 40.0,
+            w: 1120.0,
+            h: 600.0,
+            radius: 32.0,
+        }],
+    );
+    let accent = readable(
+        picture
+            .cover
+            .as_ref()
+            .map_or(rgb(0xF2A33A), |c| rgb(color::dominant_of(c))),
+    );
+
+    let spot = Rect {
+        x: X,
+        y: 88.0,
+        w: AVATAR,
+        h: AVATAR,
+        radius: AVATAR / 2.0,
+    };
+    let (face, mut name) = printable(&picture.name);
+    if name.is_empty() {
+        name = "Someone".to_string();
+    }
+    match &picture.avatar {
+        Some(img) => {
+            let side = AVATAR as u32;
+            let img = image::imageops::resize(img, side, side, FilterType::Lanczos3);
+            canvas.image_rounded(&img, spot.x, spot.y, spot.radius);
+        }
+        None => {
+            canvas.rounded_rect(spot, accent, 0.45, 0.0);
+            if let Some(initial) = name.chars().next() {
+                let initial = initial.to_uppercase().to_string();
+                let pen = Pen::white(&face.display, 64.0, 0.95);
+                let width = banner::text_width(pen.font, pen.size, &initial, 0.0);
+                canvas.text(&pen, &initial, X + (AVATAR - width) / 2.0, 176.0);
+            }
+        }
+    }
+
+    let text_x = X + AVATAR + 32.0;
+    let room = X + INNER - text_x;
+    let small = kicker_pen(0.72);
+    let kicker_width = banner::text_width(small.font, small.size, &picture.kicker, small.tracking);
+    canvas.text(&small, &picture.kicker, text_x, 110.0);
+    if !picture.aside.is_empty() {
+        let pen = kicker_pen(0.62);
+        let width = banner::text_width(pen.font, pen.size, &picture.aside, pen.tracking);
+        if kicker_width + 40.0 + width <= room {
+            canvas.text(&pen, &picture.aside, X + INNER - width, 110.0);
+        }
+    }
+    let (size, name) = fitting(face, &name, room, &[72.0, 62.0, 52.0]);
+    canvas.text(
+        &Pen::white(&face.display, size, 1.0),
+        &name,
+        text_x - 3.0,
+        176.0,
+    );
+    let sub_pen = Pen::white(&FONTS.bricolage.regular, 26.0, 0.86);
+    let subline = banner::ellipsize(sub_pen.font, sub_pen.size, &picture.subline, room);
+    canvas.text(&sub_pen, &subline, text_x, 216.0);
+
+    let (gap, width, height) = (20.0, (INNER - 40.0) / 3.0, 164.0);
+    for (i, badge) in picture.badges.iter().take(6).enumerate() {
+        let (col, row) = ((i % 3) as f32, (i / 3) as f32);
+        let rect = Rect {
+            x: X + col * (width + gap),
+            y: 262.0 + row * (height + 18.0),
+            w: width,
+            h: height,
+            radius: 22.0,
+        };
+        let earned = badge.reached > 0;
+        canvas.rounded_rect(rect, WHITE, if earned { 0.11 } else { 0.06 }, 0.0);
+
+        // The ring: the milestone reached inside, the way to the next around.
+        let radius = 44.0;
+        let center = (rect.x + 24.0 + radius, rect.y + height / 2.0);
+        if earned {
+            canvas.rounded_rect(
+                Rect {
+                    x: center.0 - 34.0,
+                    y: center.1 - 34.0,
+                    w: 68.0,
+                    h: 68.0,
+                    radius: 34.0,
+                },
+                accent,
+                0.32,
+                0.0,
+            );
+        }
+        ring(&mut canvas, center, radius, 1.0, WHITE, 0.14);
+        if badge.progress > 0.0 {
+            ring(&mut canvas, center, radius, badge.progress, accent, 1.0);
+        }
+        let inside = short_count(if earned {
+            badge.reached
+        } else {
+            badge.next.unwrap_or(0)
+        });
+        let font = &FONTS.bricolage.display;
+        let (size, inside) = fitting(&FONTS.bricolage, &inside, 58.0, &[32.0, 28.0, 24.0]);
+        let inside_width = banner::text_width(font, size, &inside, 0.0);
+        canvas.text(
+            &Pen::white(font, size, if earned { 1.0 } else { 0.4 }),
+            &inside,
+            center.0 - inside_width / 2.0,
+            center.1 + size * 0.35,
+        );
+
+        let text_x = center.0 + radius + 22.0;
+        let room = rect.x + rect.w - 18.0 - text_x;
+        let label = Pen {
+            size: 17.0,
+            tracking: 1.6,
+            ..kicker_pen(0.62)
+        };
+        canvas.text(&label, &badge.label, text_x, rect.y + 58.0);
+        let (size, value) = fitting(&FONTS.bricolage, &badge.value, room, &[30.0, 26.0, 22.0]);
+        canvas.text(
+            &Pen::white(font, size, if earned { 1.0 } else { 0.8 }),
+            &value,
+            text_x - 1.0,
+            rect.y + 94.0,
+        );
+        let detail = Pen::white(&FONTS.bricolage.regular, 19.0, 0.7);
+        let text = banner::ellipsize(detail.font, detail.size, &badge.detail, room);
+        canvas.text(&detail, &text, text_x, rect.y + 122.0);
+    }
+    sign(&mut canvas, &picture.mark);
+    canvas.into_jpeg()
+}
+
+const UP: [f32; 3] = [132.0, 224.0, 156.0];
+const DOWN: [f32; 3] = [246.0, 148.0, 132.0];
+
+/// A small triangle, pointing up or down.
+fn triangle(canvas: &mut Canvas, x: f32, y: f32, (w, h): (f32, f32), up: bool, color: [f32; 3]) {
+    for py in (y as i32 - 1)..=((y + h) as i32 + 1) {
+        for px in (x as i32 - 1)..=((x + w) as i32 + 1) {
+            // Sixteen samples a pixel, for smooth sides.
+            let inside = (0..16)
+                .filter(|s| {
+                    let sx = px as f32 + ((s % 4) as f32 + 0.5) / 4.0;
+                    let sy = py as f32 + ((s / 4) as f32 + 0.5) / 4.0;
+                    let t = (sy - y) / h;
+                    let half = if up { t } else { 1.0 - t } * w / 2.0;
+                    (0.0..=1.0).contains(&t) && (sx - (x + w / 2.0)).abs() <= half
+                })
+                .count();
+            canvas.blend(px, py, color, inside as f32 / 16.0 * 0.95);
+        }
+    }
+}
+
+/// How something moved in the chart, centred on `center`: a triangle with
+/// the number of places, or NEW. A place kept shows nothing.
+fn draw_move(canvas: &mut Canvas, moved: Option<Moved>, center: f32, baseline: f32) {
+    let (places, up) = match moved {
+        Some(Moved::Up(n)) => (n, true),
+        Some(Moved::Down(n)) => (n, false),
+        Some(Moved::New) => {
+            let pen = Pen {
+                tracking: 0.6,
+                ..Pen::white(&FONTS.bricolage.medium, 13.0, 0.75)
+            };
+            let width = banner::text_width(pen.font, pen.size, "NEW", pen.tracking);
+            canvas.text(&pen, "NEW", center - width / 2.0, baseline - 1.0);
+            return;
+        }
+        Some(Moved::Same) | None => return,
+    };
+    let color = if up { UP } else { DOWN };
+    let pen = Pen {
+        color,
+        ..Pen::white(&FONTS.bricolage.medium, 17.0, 1.0)
+    };
+    let text = places.min(99).to_string();
+    let width = 14.0 + banner::text_width(pen.font, pen.size, &text, 0.0);
+    let left = center - width / 2.0;
+    triangle(canvas, left, baseline - 10.5, (11.0, 9.0), up, color);
+    canvas.text(&pen, &text, left + 14.0, baseline);
+}
+
+fn draw_summary(
+    canvas: &mut Canvas,
+    kicker: &str,
+    headline: &str,
+    subline: &str,
+    chips: &[String],
+) {
+    canvas.text(&kicker_pen(0.72), kicker, LEFT, 92.0);
 
     let (size, headline) = fitting(
         &FONTS.bricolage,
-        &picture.headline,
+        headline,
         LEFT_WIDTH,
         &[128.0, 108.0, 92.0],
     );
@@ -321,7 +727,7 @@ fn draw_summary(canvas: &mut Canvas, picture: &StatsPicture) {
     );
 
     let sub_pen = Pen::white(&FONTS.bricolage.regular, 26.0, 0.86);
-    let subline = banner::ellipsize(sub_pen.font, sub_pen.size, &picture.subline, LEFT_WIDTH);
+    let subline = banner::ellipsize(sub_pen.font, sub_pen.size, subline, LEFT_WIDTH);
     canvas.text(&sub_pen, &subline, LEFT, 262.0);
 
     // Chips, as many as fit on one row.
@@ -330,7 +736,7 @@ fn draw_summary(canvas: &mut Canvas, picture: &StatsPicture) {
         ..Pen::white(&FONTS.bricolage.medium, 20.0, 0.95)
     };
     let (height, mut x, y) = (40.0, LEFT, 292.0);
-    for chip in &picture.chips {
+    for chip in chips {
         let width =
             banner::text_width(chip_pen.font, chip_pen.size, chip, chip_pen.tracking) + 32.0;
         if x + width > LEFT + LEFT_WIDTH {
@@ -394,14 +800,18 @@ fn draw_chart(canvas: &mut Canvas, bars: &[Bar], accent: [f32; 3]) {
     }
 }
 
-fn draw_lists(canvas: &mut Canvas, picture: &StatsPicture, accent: [f32; 3]) {
+fn draw_lists(canvas: &mut Canvas, songs: &[Song], artists: &[Artist], accent: [f32; 3]) {
     let text_x = RIGHT + 108.0;
     let text_width = RIGHT_END - text_x;
     canvas.text(&kicker_pen(0.72), "TOP SONGS", RIGHT, 92.0);
-    for (i, song) in picture.songs.iter().take(5).enumerate() {
+    for (i, song) in songs.iter().take(5).enumerate() {
         let top = 114.0 + i as f32 * 72.0;
         let rank = Pen::white(&FONTS.bricolage.display, 26.0, 0.45);
-        canvas.text(&rank, &(i + 1).to_string(), RIGHT, top + 40.0);
+        // A song that moved makes room for how far under its place.
+        let moving = song.moved.is_some_and(|m| m != Moved::Same);
+        let baseline = if moving { top + 32.0 } else { top + 40.0 };
+        canvas.text(&rank, &(i + 1).to_string(), RIGHT, baseline);
+        draw_move(canvas, song.moved, RIGHT + 11.0, top + 54.0);
 
         let cover = Rect {
             x: RIGHT + 36.0,
@@ -445,11 +855,11 @@ fn draw_lists(canvas: &mut Canvas, picture: &StatsPicture, accent: [f32; 3]) {
         canvas.text(&detail_pen, &detail, text_x, top + 53.0);
     }
 
-    if picture.artists.is_empty() {
+    if artists.is_empty() {
         return;
     }
     canvas.text(&kicker_pen(0.72), "TOP ARTISTS", RIGHT, 506.0);
-    for (i, artist) in picture.artists.iter().take(3).enumerate() {
+    for (i, artist) in artists.iter().take(3).enumerate() {
         let baseline = 542.0 + i as f32 * 34.0;
         let rank = Pen::white(&FONTS.bricolage.display, 22.0, 0.45);
         canvas.text(&rank, &(i + 1).to_string(), RIGHT, baseline);
@@ -460,7 +870,14 @@ fn draw_lists(canvas: &mut Canvas, picture: &StatsPicture, accent: [f32; 3]) {
         canvas.text(&name_pen, &name, RIGHT + 36.0, baseline);
         let name_width = banner::text_width(name_pen.font, name_pen.size, &name, 0.0);
         let detail_pen = Pen::white(&FONTS.bricolage.regular, 19.0, 0.7);
-        let room = RIGHT_END - (RIGHT + 36.0 + name_width + 14.0);
+        let moving = artist.moved.is_some_and(|m| m != Moved::Same);
+        let end = if moving {
+            draw_move(canvas, artist.moved, RIGHT_END - 14.0, baseline);
+            RIGHT_END - 40.0
+        } else {
+            RIGHT_END
+        };
+        let room = end - (RIGHT + 36.0 + name_width + 14.0);
         let detail = banner::ellipsize(detail_pen.font, detail_pen.size, &artist.detail, room);
         canvas.text(
             &detail_pen,
@@ -517,20 +934,30 @@ mod tests {
                 artist: "Breaking Benjamin".into(),
                 plays: format!("{} plays", 23 - i),
                 cover: with_covers.then(|| cover(i as u8 * 40)),
+                moved: [
+                    Some(Moved::Up(2)),
+                    None,
+                    Some(Moved::New),
+                    Some(Moved::Down(12)),
+                    Some(Moved::Same),
+                ][i],
             })
             .collect(),
             artists: vec![
                 Artist {
                     name: "Breaking Benjamin".into(),
                     detail: "41 plays · 2 hr 3 min".into(),
+                    moved: Some(Moved::Up(1)),
                 },
                 Artist {
                     name: "Three Days Grace And A Much Longer Name Than Fits".into(),
                     detail: "18 plays · 58 min".into(),
+                    moved: Some(Moved::Down(1)),
                 },
                 Artist {
                     name: "Saliva".into(),
                     detail: "9 plays · 31 min".into(),
+                    moved: None,
                 },
             ],
         }
@@ -620,6 +1047,107 @@ mod tests {
                 std::fs::write(format!("{dir}/{name}.jpg"), &jpeg).unwrap();
             }
         }
+    }
+
+    fn badge(label: &str, value: &str, detail: &str, reached: u64, progress: f32) -> BadgeTile {
+        BadgeTile {
+            label: label.into(),
+            value: value.into(),
+            detail: detail.into(),
+            reached,
+            next: Some(10),
+            progress,
+        }
+    }
+
+    #[test]
+    fn draws_a_leaderboard() {
+        let people = [
+            ("Ana", "12h 3m", 1.0, Some(Moved::Up(2))),
+            ("Vlad", "9h 41m", 0.8, Some(Moved::Same)),
+            (
+                "Someone With A Very Long Nickname Indeed",
+                "4h 2m",
+                0.33,
+                Some(Moved::New),
+            ),
+            ("夜に駆ける", "58m", 0.08, Some(Moved::Down(12))),
+            ("Ioana", "31s", 0.0, None),
+        ];
+        for (name, count) in [("board", 5), ("board-one", 1)] {
+            let stats = sample(7, true);
+            let jpeg = render_board(&BoardPicture {
+                kicker: "LAST WEEK · DEC 14–20".into(),
+                mark: "LOSKI".into(),
+                headline: "31h 12m".into(),
+                subline: "of music · 412 plays · 96 songs · 5 listeners".into(),
+                chips: vec!["+4 hr vs Dec 7–13".into(), "Best day: Saturday".into()],
+                people: people
+                    .iter()
+                    .take(count)
+                    .enumerate()
+                    .map(|(i, (name, time, share, moved))| BoardPerson {
+                        name: name.to_string(),
+                        time: time.to_string(),
+                        share: *share,
+                        avatar: (i != 1).then(|| cover(i as u8 * 60)),
+                        moved: *moved,
+                    })
+                    .collect(),
+                songs: stats.songs,
+                artists: stats.artists,
+            });
+            let img = image::load_from_memory(&jpeg).unwrap();
+            assert_eq!((img.width(), img.height()), (WIDTH, HEIGHT));
+            if let Ok(dir) = std::env::var("LOSKI_BANNER_OUT") {
+                std::fs::write(format!("{dir}/{name}.jpg"), &jpeg).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn draws_a_profile() {
+        for (name, who, avatar, cover) in [
+            ("profile", "Ana", Some(cover(200)), Some(cover(90))),
+            (
+                "profile-long",
+                "夜 Someone With A Very Long Nickname Indeed",
+                None,
+                None,
+            ),
+            ("profile-unprintable", "夜に駆ける", None, Some(art(2))),
+        ] {
+            let jpeg = render_profile(&ProfilePicture {
+                kicker: "LISTENING SINCE OCTOBER 28, 2026".into(),
+                mark: "LOSKI".into(),
+                name: who.into(),
+                subline: "142 hours 12 minutes of music · 380 songs · 96 artists".into(),
+                aside: "MOSTLY ALTERNATIVE METAL".into(),
+                avatar,
+                cover,
+                badges: vec![
+                    badge("HOURS", "142 hours", "108 more to reach 250", 100, 0.28),
+                    badge(
+                        "SONGS",
+                        "2,604 plays",
+                        "2,396 more to reach 5,000",
+                        2_500,
+                        0.04,
+                    ),
+                    badge("STREAK", "23 days", "7 more to reach 30", 14, 0.56),
+                    badge("ARTISTS", "96 artists", "4 more to reach 100", 50, 0.92),
+                    badge("ON REPEAT", "612 plays", "As high as it goes", 500, 1.0),
+                    badge("TOGETHER", "25 min", "First badge at 1", 0, 0.0),
+                ],
+            });
+            let img = image::load_from_memory(&jpeg).unwrap();
+            assert_eq!((img.width(), img.height()), (WIDTH, HEIGHT));
+            if let Ok(dir) = std::env::var("LOSKI_BANNER_OUT") {
+                std::fs::write(format!("{dir}/{name}.jpg"), &jpeg).unwrap();
+            }
+        }
+        assert_eq!(short_count(2_500), "2.5K");
+        assert_eq!(short_count(10_000), "10K");
     }
 
     /// Made-up album art: a two-colour gradient with two soft blobs of light.
@@ -754,20 +1282,30 @@ mod tests {
                     artist: artist.to_string(),
                     plays: format!("{} plays", 23 - i * 3),
                     cover: Some(cover(i)),
+                    moved: [
+                        Some(Moved::Up(2)),
+                        Some(Moved::Same),
+                        Some(Moved::New),
+                        Some(Moved::Down(1)),
+                        Some(Moved::New),
+                    ][i],
                 })
                 .collect(),
             artists: vec![
                 Artist {
                     name: "B.U.G. Mafia".into(),
                     detail: "37 plays · 2 hr 26 min".into(),
+                    moved: Some(Moved::Up(1)),
                 },
                 Artist {
                     name: "Breaking Benjamin".into(),
                     detail: "23 plays · 1 hr 32 min".into(),
+                    moved: Some(Moved::Down(1)),
                 },
                 Artist {
                     name: "Rammstein".into(),
                     detail: "14 plays · 45 min".into(),
+                    moved: None,
                 },
             ],
         };

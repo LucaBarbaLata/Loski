@@ -1,0 +1,154 @@
+# What people say to Loski, and what it should do. The checks on GitHub read every
+# line of it (see `phrases` in src/speech.rs), and scripts/voice-bench.ps1 speaks the
+# first two parts for the voice commands bench. After the tab: what it should do, as
+# in `Spoken`, with a song's name after a colon.
+
+[commands]
+Loski, stop	Pause
+Loski start	Resume
+Loski, pause the music	Pause
+Loski, resume	Resume
+Okay Loski, pause	Pause
+Loski, skip	Skip
+Loski, skip this song	Skip
+Loski, next song please	Skip
+Loski, can you skip this one	Skip
+Loski, go back	Previous
+Loski, previous song	Previous
+Loski, volume thirty	Volume(30)
+Loski, set the volume to fifty	Volume(50)
+Loski, turn it up	Louder
+Loski, quieter	Quieter
+Loski, turn it down a bit	Quieter
+Hey Loski, shuffle	Shuffle
+Loski, shuffle the queue	Shuffle
+Loski, play Numb by Linkin Park	Play:numb by linkin park
+Loski, play Bohemian Rhapsody	Play:bohemian rhapsody
+Loski, play Blinding Lights by The Weeknd	Play:blinding lights by the weeknd
+Loski, play The Diary of Jane	Play:the diary of jane
+Loski, I like this song	Like
+Loski, like this	Like
+Loski, leave	Leave
+Loski, what's playing?	WhatsPlaying
+Loski, what song is this?	WhatsPlaying
+Loski, play Numb next	PlayNext:numb
+Loski, add Bohemian Rhapsody	Add:bohemian rhapsody
+Loski, play my liked songs	Liked
+Loski, play my playlist Chill Vibes	Playlist:chill vibes
+Loski, more like this	Radio
+Loski, repeat this song	Repeat(Song)
+Loski, repeat the queue	Repeat(Queue)
+Loski, stop repeating	Repeat(Off)
+Loski, forward thirty seconds	Seek(30)
+Loski, go back ten seconds	Seek(-10)
+Loski, sleep in thirty minutes	Sleep(Some(30))
+Loski, stop after this song	Sleep(None)
+Loski, cancel the sleep timer	SleepOff
+Loski, who sings this?	Ask(Artist)
+Loski, what album is this from?	Ask(Album)
+Loski, what year is this from?	Ask(Year)
+Loski, how long is this song?	Ask(Length)
+Loski, what's next?	Ask(Next)
+Loski, what was the last song?	Ask(Before)
+Loski, who added this?	Ask(AskedBy)
+Loski, how many times have I heard this?	Ask(Plays)
+Loski, how many songs are in the queue?	Ask(Queue)
+Loski, like	Like
+Loski, unlike this song	Unlike
+Loski, play something like Numb	SomethingLike:numb
+Loski, play songs like Bohemian Rhapsody	SomethingLike:bohemian rhapsody
+
+# Said in a call, not to Loski: nothing should happen.
+[talk]
+I want to skip this level, it's way too hard.
+Stop it, that's so funny.
+Can you play the game with us tonight?
+Next time we should go to the beach.
+Turn it up, I can't hear you at all.
+Loski is honestly the best bot we have.
+I told Loski to stop yesterday and it did.
+Hey, what do you want to play next?
+Let's go back to the lobby and wait.
+Pause the video for a second.
+Did you like this song or not?
+Lower the volume on your mic, please.
+We could shuffle the teams this round.
+I think Loski played this one before.
+Wait, wait, wait, someone is at the door.
+Leave the party and join mine.
+That was the best match all week.
+My brother keeps stealing my headphones.
+Do you remember the name of that song?
+Play it again, that was hilarious.
+We need one more player for the ranked game.
+Who wants pizza after this?
+Honestly the new update ruined everything.
+Loski, you are the best, you know that?
+Go back to the start, you missed the key.
+Let's start the next round now.
+Can you send me the link to that playlist?
+I love this song so much.
+Skip the cutscene, it takes forever.
+The previous season was way better than this one.
+What's playing on the radio this weekend?
+Add me on Discord after the game.
+I could listen to this on repeat all day.
+Fast forward to the good part of the movie.
+I'm going to sleep in thirty minutes, I swear.
+Who sings this at the concert tomorrow?
+What album did you listen to last night?
+How long is this going to take?
+What's next on the list, the red one?
+I want something like that for my birthday.
+
+# As the speech model has written them down, or might.
+[heard]
+Lowski, pause.	Pause
+Losky next song please	Skip
+Loski's, stop.	Pause
+Hey, Loski! Skip it.	Skip
+OK Loski. Next song.	Skip
+Loski started.	Resume
+Loski skipped this song.	Skip
+Loski, volume 30%.	Volume(30)
+Loski volume, 40.	Volume(40)
+Loski, turn the volume up, please.	Louder
+Loski, play my like songs.	Liked
+Loski, play my likes.	Liked
+Loski, play my life songs.	Liked
+Loski, play my light songs.	Liked
+Loski plays songs like Bohemian Rhapsody.	SomethingLike:bohemian rhapsody
+Loski, what ear is this from?	Ask(Year)
+Loski, repeat the cue.	Repeat(Queue)
+Loski, add Bohemian Rhapsody to the queue.	Add:bohemian rhapsody
+Loski, forward 30 seconds.	Seek(30)
+Loski, go back 10 seconds.	Seek(-10)
+Loski, sleep in half an hour.	Sleep(Some(30))
+Loski, who's singing?	Ask(Artist)
+Loski, who is this by?	Ask(Artist)
+Loski what band is this	Ask(Artist)
+Loski, when did this come out?	Ask(Year)
+Loski, how much is left?	Ask(Length)
+Loski, what's up next?	Ask(Next)
+Loski, what was that song?	Ask(Before)
+Loski, who asked for this?	Ask(AskedBy)
+Loski, have I heard this before?	Ask(Plays)
+Loski, how long is the cue?	Ask(Queue)
+Loski, what's this song called?	WhatsPlaying
+Loski, start a radio from Numb.	SomethingLike:numb
+Loski, play something like this.	Radio
+Loski, how about you skip this one?	Skip
+That's so easy. Loski, skip. Can you play the game?	Skip
+
+# Written down, and nothing Loski can do anything with.
+[nothing]
+Loski, what's the weather?
+Loski, what should we do next week?
+Loski, who are you?
+Loski, where did you go back then?
+Loski, don't stop the music.
+Loski, I'd like to hear Numb.
+Loski, when do we start?
+I told Loski to stop. It did.
+Stop it. I told Loski to skip.
+Lots of people skip it.

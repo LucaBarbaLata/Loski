@@ -24,6 +24,8 @@ const LIKED: [&str; 3] = ["Liked!", "Good taste.", "Heart added."];
 const BYE: [&str; 3] = ["Bye!", "See you!", "Catch you later!"];
 pub const VOTED_SKIP: &str = "The call voted. Skipping!";
 pub const UNLIKED: &str = "Like taken back.";
+pub const LIKED_ALREADY: &str = "You like it already.";
+pub const NOT_LIKED: &str = "You haven't liked it.";
 pub const LIKED_SONGS: &str = "Playing your liked songs.";
 pub const RADIO: &str = "Starting a radio from this song.";
 pub const REPEAT_SONG: &str = "Repeating this song.";
@@ -115,6 +117,8 @@ pub fn spoken_lines(name: &str) -> Vec<String> {
         &[
             VOTED_SKIP,
             UNLIKED,
+            LIKED_ALREADY,
+            NOT_LIKED,
             LIKED_SONGS,
             RADIO,
             REPEAT_SONG,
