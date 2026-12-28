@@ -287,7 +287,7 @@ The project builds inside Docker, so you don't need a local Rust toolchain:
 
 ```bash
 docker build -t loski-dev - <<'EOF'
-FROM rust:1.99.1-bookworm
+FROM rust:1.100.1-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends cmake pkg-config libopus-dev clang libclang-dev && rustup component add clippy rustfmt
 EOF
 docker run --rm -v "$PWD:/src" -v loski-cargo:/usr/local/cargo/registry -v loski-target:/target -e CARGO_TARGET_DIR=/target -w /src loski-dev cargo test

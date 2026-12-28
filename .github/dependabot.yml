@@ -14,6 +14,12 @@ updates:
     groups:
       small-updates:
         update-types: [minor, patch]
+    ignore:
+      # songbird, which carries the sound into the call, works with twilight
+      # up to 0.17. Take this out once a newer songbird goes further, and
+      # update all of twilight together with it.
+      - dependency-name: "twilight-*"
+        versions: [">=0.18.0"]
     open-pull-requests-limit: 5
 
   # The Rust and Debian images in the Dockerfile. Checks reads the Rust
