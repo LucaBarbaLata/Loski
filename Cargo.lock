@@ -2407,7 +2407,7 @@ dependencies = [
  "ort",
  "parking_lot 0.12.5",
  "protobuf",
- "rand 0.9.5",
+ "rand 0.10.3",
  "reqwest",
  "serde",
  "serde_json",
