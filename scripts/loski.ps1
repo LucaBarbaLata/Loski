@@ -195,7 +195,7 @@ function Test-UpToDate {
 }
 
 # How many people are in Loski's call, or -1 when Loski can't say (it's
-# stopped, or it's a version from before 3.1).
+# stopped, or it's a version from before 4.0).
 function Get-Listeners {
     if (-not (Test-Running)) { return -1 }
     $out = docker exec $Container loski health listeners 2>$null

@@ -2,11 +2,10 @@
 
 What changed in each Loski release. Loski DMs you when a new one is out; `.\loski update` brings it in.
 
-## Unreleased
+## 4.0.0 (2026-12-28)
 
 ### Added
 
-- A daily checkup: once a day Loski tries searching, playing a song (without playing it out loud) and a radio, and DMs you when one of them stops working, which usually means Spotify changed something. `loski selftest` checks playing a song too.
 - Links from YouTube, Apple Music, Deezer, SoundCloud and TikTok, in `/play`, `/radio`, `/request`, `/lyrics` and the right-click entries. Loski finds the song on Spotify and plays it, or shows what's close when it isn't sure.
 - Scenes: `/scene save` keeps a playlist, a sound and a volume under one name, like "Gaming", and one button starts it, from `/scene list` or the panel's More menu.
 - Five new sounds in `/filter`: lo-fi, vaporwave, underwater, phone and concert hall.
@@ -19,6 +18,7 @@ What changed in each Loski release. Loski DMs you when a new one is out; `.\losk
 - Talking back: seven new voices that run on any processor, no graphics card needed. They're Kokoro's, far more natural than the simpler ones and clean, and they know how to say names no dictionary has. **Heart** is the one to try first, under **Talking back** in `/voice`.
 - Installing with one command, on Windows, Linux and macOS: it gets Loski's files, starts it and opens the setup page, with no git and no administrator rights. `loski update` keeps those files up to date too. The commands are in the README.
 - `FAQ.md`: the common problems and how to fix them, from Docker that isn't running to a Spotify login that's refused.
+- A daily checkup: once a day Loski tries searching, playing a song (without playing it out loud) and a radio, and DMs you when one of them stops working, which usually means Spotify changed something. `loski selftest` checks playing a song too.
 - Loski notices when the computer's clock runs too fast or too slow, which makes the music speed up and slow down, and tells you in a DM and in `/status`. INSTALLATION.md says how to fix it.
 - `loski rollback`: back to the version before the last update, and again to undo it. `loski rollback 3.0.0` goes to that release.
 - Loski restarts by itself when it gets stuck, and Docker shows whether it's healthy (`docker ps`, `loski status`).

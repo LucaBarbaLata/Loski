@@ -203,7 +203,7 @@ up_to_date() {
 }
 
 # How many people are in Loski's call, or -1 when Loski can't say (it's
-# stopped, or it's a version from before 3.1).
+# stopped, or it's a version from before 4.0).
 listeners() {
     local count
     if running && count="$(docker exec "$CONTAINER" loski health listeners 2>/dev/null)" &&
