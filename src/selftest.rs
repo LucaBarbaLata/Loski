@@ -7,10 +7,13 @@ use anyhow::{Context, Result};
 
 use crate::{
     config::Config,
+    speech,
     spotify::{
-        self, Spotify,
+        self, Lookup, Spotify,
+        links::Found,
         web::{SearchKind, WebApi},
     },
+    talk,
 };
 
 pub async fn run(cfg: Arc<Config>) -> Result<()> {
@@ -41,6 +44,12 @@ pub async fn run(cfg: Arc<Config>) -> Result<()> {
         .into_iter()
         .next()
         .context("no seed song found")?;
+    spotify.check_playback(seed.id).await?;
+    println!(
+        "✓ playback: {} has audio, its key and a place to download it",
+        seed.title
+    );
+
     let radio = spotify.radio(&seed).await?;
     let sample: Vec<_> = radio.tracks.iter().take(3).map(|t| t.display()).collect();
     println!(
@@ -50,11 +59,38 @@ pub async fn run(cfg: Arc<Config>) -> Result<()> {
         sample.join(" | ")
     );
 
-    match spotify.liked_songs(true).await {
+    // The same song everywhere, so what each service answers can be checked.
+    for link in [
+        "https://www.youtube.com/watch?v=kXYiU_JCYtU",
+        "https://music.apple.com/us/album/numb/528435845?i=528437514",
+        "https://www.deezer.com/track/677232",
+        "https://soundcloud.com/linkinpark/numb",
+    ] {
+        let Lookup::Elsewhere(link) = spotify::parse_lookup(link) else {
+            continue;
+        };
+        let service = link.service.label();
+        match spotify.find_elsewhere(&link).await {
+            Ok(Found::Song(track)) => println!("✓ {service} link: {}", track.display()),
+            Ok(Found::Album(_)) => println!("✓ {service} link: an album"),
+            Ok(Found::Maybe { query, results }) => println!(
+                "✓ {service} link: not sure, {} results for “{query}”",
+                results.len()
+            ),
+            Err(e) => println!("✗ {service} link: {e:#}"),
+        }
+    }
+
+    match spotify.liked_songs(false).await {
         Ok(liked) => println!(
-            "✓ liked songs: loaded {} (more available: {})",
+            "✓ liked songs: loaded {} (more available: {}), first: {}",
             liked.tracks.len(),
-            liked.truncated
+            liked.truncated,
+            liked
+                .tracks
+                .first()
+                .map(|t| t.display())
+                .unwrap_or_default()
         ),
         Err(e) => println!("✗ liked songs: {e:#}"),
     }
@@ -76,6 +112,39 @@ pub async fn run(cfg: Arc<Config>) -> Result<()> {
         playlists.len(),
         names.join(", ")
     );
+
+    for model in &speech::MODELS {
+        let path = model.path(&cfg.data_dir);
+        if !path.exists() {
+            continue;
+        }
+        let tried = tokio::task::spawn_blocking(move || speech::try_out(&path)).await?;
+        match tried {
+            Ok(tried) => println!(
+                "✓ voice commands: the {} speech model and Silero run, {} ms to try",
+                model.label,
+                tried.as_millis()
+            ),
+            Err(e) => println!("✗ voice commands, the {} speech model: {e:#}", model.label),
+        }
+    }
+    for voice in &talk::VOICES {
+        if !voice.available() || voice.download_mb(&cfg.data_dir) > 0 {
+            continue;
+        }
+        let data_dir = cfg.data_dir.clone();
+        let tried = tokio::task::spawn_blocking(move || talk::try_out(voice, &data_dir)).await?;
+        match tried {
+            Ok((loaded, said, speech)) => println!(
+                "✓ talking back, as {}: {:.1} s of speech in {} ms, after {} ms to load",
+                voice.label,
+                speech.samples.len() as f32 / speech.rate as f32,
+                said.as_millis(),
+                loaded.as_millis()
+            ),
+            Err(e) => println!("✗ talking back, as {}: {e:#}", voice.label),
+        }
+    }
     Ok(())
 }
 

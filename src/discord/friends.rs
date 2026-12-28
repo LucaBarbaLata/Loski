@@ -9,9 +9,12 @@ use std::{
 use anyhow::Result;
 use parking_lot::Mutex;
 use twilight_model::{
-    channel::message::{
-        Component,
-        component::{SelectDefaultValue, SelectMenu, SelectMenuOption, SelectMenuType},
+    channel::{
+        ChannelType,
+        message::{
+            Component,
+            component::{SelectDefaultValue, SelectMenu, SelectMenuOption, SelectMenuType},
+        },
     },
     id::{
         Id,
@@ -22,11 +25,13 @@ use twilight_model::{
 use super::{
     App,
     cards::{self, Btn, color},
+    commands,
     icons::{Icon, Icons},
     interact::Ix,
-    library, oops, requests, settings,
+    leaderboard, library, oops, requests, settings,
 };
 use crate::{
+    engine::Audience,
     spotify::auth::now_unix,
     store::{Like, Prefs},
     track::TrackInfo,
@@ -49,11 +54,13 @@ pub enum Access {
 /// Who may use a slash command (or a right-click command, by its name).
 pub fn command_needs(name: &str) -> Access {
     match name {
-        "request" | "lyrics" | "help" | "voice" | "nowplaying" => Access::Listener,
+        "request" | "lyrics" | "help" | "voice" | "nowplaying" | "profile" | "leaderboard" => {
+            Access::Listener
+        }
         "play" | "queue" | "panel" | "join" => Access::Queue,
         menu if library::is_queue_menu(menu) => Access::Queue,
-        "settings" | "stats" | "wrapped" | "history" | "mix" | "follow" | "liked" | "playlist"
-        | "status" | "normalize" | "customize" | "24-7" => Access::Owner,
+        "settings" | "stats" | "wrapped" | "history" | "mix" | "scene" | "liked" | "playlist"
+        | "status" | "customize" | "24-7" => Access::Owner,
         _ => Access::Full,
     }
 }
@@ -216,8 +223,9 @@ struct RoomState {
     session: Vec<(Arc<TrackInfo>, Vec<String>)>,
     /// Friends' names by user id, also kept in `data/friends.json`.
     names: HashMap<u64, String>,
-    /// Who was in the call at the last look, to notice when that changes.
-    present: Vec<(u64, String)>,
+    /// The server and who was in the call at the last look, to notice when
+    /// that changes.
+    present: (Option<u64>, Vec<(u64, String)>),
 }
 
 impl Room {
@@ -229,7 +237,7 @@ impl Room {
                 votes: HashSet::new(),
                 session: Vec::new(),
                 names,
-                present: Vec::new(),
+                present: (None, Vec::new()),
             }),
         }
     }
@@ -306,23 +314,55 @@ pub fn session_over(app: &App) -> Vec<(Arc<TrackInfo>, Vec<String>)> {
 /// The heart on the panel: anyone in the call can like the song, and
 /// pressing it again takes the like back. Returns whether it's liked now.
 pub fn toggle_like(app: &App, track: &Arc<TrackInfo>, user: u64, name: &str) -> Result<bool> {
+    let had = likes(app, track, user, |likes| {
+        let had = likes.remove(&user).is_some();
+        if !had {
+            likes.insert(user, name.to_string());
+        }
+        had
+    })?;
+    Ok(!had)
+}
+
+/// Puts `user`'s ♥ on the song, or with `like` false takes it back; says
+/// whether it wasn't so already.
+pub fn set_like(
+    app: &App,
+    track: &Arc<TrackInfo>,
+    user: u64,
+    name: &str,
+    like: bool,
+) -> Result<bool> {
+    let had = likes(app, track, user, |likes| {
+        if like {
+            likes.insert(user, name.to_string()).is_some()
+        } else {
+            likes.remove(&user).is_some()
+        }
+    })?;
+    // The ♥ count on the panel.
+    app.ui.mark_dirty();
+    Ok(had != like)
+}
+
+/// Changes who likes the song, for someone in the call.
+fn likes<T>(
+    app: &App,
+    track: &Arc<TrackInfo>,
+    user: u64,
+    change: impl FnOnce(&mut BTreeMap<u64, String>) -> T,
+) -> Result<T> {
     if !listeners(app).iter().any(|l| l.id == user) {
         return Err(oops("Join the voice channel to like songs."));
     }
-    let (earlier, liked) = {
+    let (earlier, changed) = {
         let mut st = app.room.state.lock();
         // The song may have changed before its notice arrived here.
         let earlier = st.move_to(Some(track));
-        let liked = if st.likes.remove(&user).is_some() {
-            false
-        } else {
-            st.likes.insert(user, name.to_string());
-            true
-        };
-        (earlier, liked)
+        (earlier, change(&mut st.likes))
     };
     save_likes(app, earlier);
-    Ok(liked)
+    Ok(changed)
 }
 
 /// A vote to skip this song from someone who can't skip by themselves.
@@ -394,7 +434,11 @@ pub fn people_changed(app: &App) {
         // Music to an empty room (24/7) isn't you listening.
         core.engine.set_alone(people.is_empty());
     }
-    let present: Vec<(u64, String)> = people.iter().map(|l| (l.id, l.name.clone())).collect();
+    let guild = app.voice.guild().map(Id::get);
+    let present = (
+        guild,
+        people.iter().map(|l| (l.id, l.name.clone())).collect(),
+    );
     {
         // Voice updates come for the whole server (mutes, other channels).
         let mut st = app.room.state.lock();
@@ -403,11 +447,16 @@ pub fn people_changed(app: &App) {
         }
         st.present = present;
     }
+    // Someone to listen to may have come, or the last one left.
+    app.ears.look_again();
     let owner = app.owner_id().get();
     let friends: Vec<&Listener> = people.iter().filter(|l| l.id != owner).collect();
     if let Some(core) = app.core.get() {
-        core.engine
-            .set_audience(friends.iter().map(|l| l.id).collect());
+        core.engine.set_audience(Audience {
+            friends: friends.iter().map(|l| l.id).collect(),
+            you: people.iter().any(|l| l.id == owner),
+            guild,
+        });
     }
     let names = {
         let mut st = app.room.state.lock();
@@ -490,7 +539,8 @@ fn picker(
 ) -> Component {
     cards::row(vec![Component::SelectMenu(SelectMenu {
         id: None,
-        channel_types: None,
+        channel_types: matches!(kind, SelectMenuType::Channel)
+            .then(|| vec![ChannelType::GuildText, ChannelType::GuildAnnouncement]),
         custom_id: id.to_string(),
         default_values: (!chosen.is_empty()).then_some(chosen),
         disabled: false,
@@ -617,6 +667,24 @@ pub fn friends_card(icons: &Icons, prefs: &Prefs) -> Component {
                     ),
                 ],
             )]),
+            cards::text(match prefs.board_in {
+                Some((_, channel)) => format!(
+                    "-# WEEKLY LEADERBOARD\nLast week's top listeners, songs and artists go up in <#{channel}> every Monday morning. Anyone here can see the week so far with `/leaderboard`."
+                ),
+                None => "-# WEEKLY LEADERBOARD\nOff. Pick a channel, and last week's top listeners (you too), songs and artists go up there every Monday morning.".to_string(),
+            }),
+            picker(
+                "loski:friends:board",
+                SelectMenuType::Channel,
+                1,
+                "Leaderboard: off. Pick a channel for it",
+                prefs
+                    .board_in
+                    .and_then(|(_, channel)| Id::new_checked(channel))
+                    .map(SelectDefaultValue::Channel)
+                    .into_iter()
+                    .collect(),
+            ),
             cards::row(vec![Btn::label("loski:friends:back", "Back").build(icons)]),
         ],
     )
@@ -655,6 +723,14 @@ pub async fn change(ix: &Ix, key: &str, values: &[String]) -> Result<()> {
         "votes" => {
             app.update_prefs(|p| p.vote_skip_off = value == Some("off"));
             app.ui.mark_dirty();
+        }
+        "board" => {
+            let channel = value.and_then(|v| v.parse().ok()).and_then(Id::new_checked);
+            let place = match channel {
+                Some(channel) => Some((commands::guild(ix)?, channel)),
+                None => None,
+            };
+            leaderboard::set_channel(app, place);
         }
         "back" => return settings::show(ix).await,
         _ => {}

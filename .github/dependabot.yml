@@ -1,0 +1,36 @@
+# Dependabot opens a pull request when something Loski is built from has a
+# new version. The Checks workflow builds and tests each one, so a red one
+# means the update needs work before it goes in.
+version: 2
+updates:
+  # Rust crates. Small updates come together in one pull request a week; a
+  # bigger one (librespot, songbird or twilight changing their API, say)
+  # gets a pull request of its own.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      small-updates:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
+
+  # The Rust and Debian images in the Dockerfile. Checks reads the Rust
+  # version from there, so the two always build with the same Rust.
+  # voice/Dockerfile is left out on purpose: its PyTorch is matched to
+  # Chatterbox and to the RTX 50 series by hand.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+
+  # The actions the workflows use.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

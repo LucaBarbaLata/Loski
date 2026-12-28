@@ -4,12 +4,13 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Days, Months, NaiveDate, Utc};
 use chrono_tz::Tz;
 use futures::future::join_all;
 use librespot_core::{SpotifyId, SpotifyUri};
 use twilight_interactions::command::{CommandModel, CommandOption, CreateCommand, CreateOption};
 use twilight_model::{
+    application::command::CommandOptionChoice,
     channel::message::{Component, component::ButtonStyle},
     http::attachment::Attachment,
 };
@@ -23,9 +24,10 @@ use super::{
     oops,
 };
 use crate::{
+    dates::parse_day,
     genres,
     picture::{self, StatsPicture, Tile, WrappedPicture},
-    stats::{self, Bar, Range, Stats, Together},
+    stats::{self, Bar, Before, Moved, Range, Stats, Together},
     util::{escape_md, fmt_duration_words, truncate},
 };
 
@@ -45,6 +47,10 @@ pub enum StatsRange {
     Week,
     #[option(name = "This month", value = "month")]
     Month,
+    #[option(name = "Last month", value = "last")]
+    LastMonth,
+    #[option(name = "This year", value = "year")]
+    Year,
     #[option(name = "All time", value = "all")]
     All,
 }
@@ -57,6 +63,12 @@ pub enum StatsRange {
 pub struct StatsCmd {
     /// Which stretch of time (this month if you leave it out)
     range: Option<StatsRange>,
+    /// Or from this day on, like Dec 1, 1.12.2026 or yesterday
+    #[command(autocomplete = true, max_length = 40)]
+    from: Option<String>,
+    /// Up to this day (today if you leave it out)
+    #[command(autocomplete = true, max_length = 40)]
+    to: Option<String>,
 }
 
 #[derive(CommandModel, CreateCommand)]
@@ -79,7 +91,10 @@ pub(super) async fn compute(app: &App, range: Range) -> Stats {
     let now = now(app);
     let known = app.genres.known();
     let stats = tokio::task::spawn_blocking(move || {
-        let mut stats = stats::compute(&store.all_history(), range, now, &known);
+        let mut history = store.all_history();
+        // What friends played while you were away isn't your listening.
+        history.retain(|entry| !entry.without_you);
+        let mut stats = stats::compute(&history, range, now, &known);
         stats.loski_ms = stats::played_in(
             &store.played_hours(),
             stats.first_day,
@@ -103,11 +118,80 @@ fn friend_name(app: &App, id: u64) -> String {
         .unwrap_or_else(|| "a friend".to_string())
 }
 
+/// The month before the one `today` is in.
+fn last_month(today: NaiveDate) -> Range {
+    let day = today.checked_sub_months(Months::new(1)).unwrap_or(today);
+    Range::WholeMonth {
+        year: day.year(),
+        month: day.month(),
+    }
+}
+
+/// The days someone typed, or None when they typed neither.
+fn picked_days(from: Option<&str>, to: Option<&str>, today: NaiveDate) -> Result<Option<Range>> {
+    let read = |typed: &str| {
+        parse_day(typed, today).ok_or_else(|| {
+            oops(format!(
+                "I couldn't read “{}” as a day. Try `Dec 1`, `1.12.2026` or `yesterday`.",
+                escape_md(&truncate(typed, 40))
+            ))
+        })
+    };
+    let Some(from) = from else {
+        return match to {
+            Some(_) => Err(oops("Say which day to start from too, like `from:Dec 1`.")),
+            None => Ok(None),
+        };
+    };
+    let first = read(from)?;
+    let last = to.map(read).transpose()?.unwrap_or(today);
+    let (first, last) = (first.min(last), first.max(last));
+    if first > today {
+        return Err(oops("Those days haven't come yet."));
+    }
+    Ok(Some(Range::Days {
+        first,
+        last: last.min(today),
+    }))
+}
+
+/// Days to pick while typing `from:` or `to:`, spelled out, so it's clear
+/// how "1.12" is read.
+pub fn day_suggestions(app: &App, option: &str, typed: &str) -> Vec<CommandOptionChoice> {
+    let today = now(app).date_naive();
+    let days = if typed.trim().is_empty() {
+        let month = today.with_day(1).unwrap_or(today);
+        let back = |days| today - Days::new(days);
+        if option == "to" {
+            vec![today, back(1), back(7), month - Days::new(1)]
+        } else {
+            vec![
+                month,
+                month.checked_sub_months(Months::new(1)).unwrap_or(month),
+                back(6),
+                back(29),
+                today.with_ordinal(1).unwrap_or(today),
+            ]
+        }
+    } else {
+        parse_day(typed, today).into_iter().collect()
+    };
+    days.into_iter()
+        .map(|day| commands::choice(day.format("%A, %B %-d, %Y").to_string(), day.to_string()))
+        .collect()
+}
+
 pub async fn stats(ix: &Ix, cmd: StatsCmd) -> Result<()> {
-    let range = match cmd.range {
-        Some(StatsRange::Week) => Range::Week,
-        Some(StatsRange::All) => Range::AllTime,
-        Some(StatsRange::Month) | None => Range::Month,
+    let today = now(&ix.app).date_naive();
+    let range = match picked_days(cmd.from.as_deref(), cmd.to.as_deref(), today)? {
+        Some(days) => days,
+        None => match cmd.range {
+            Some(StatsRange::Week) => Range::Week,
+            Some(StatsRange::All) => Range::AllTime,
+            Some(StatsRange::LastMonth) => last_month(today),
+            Some(StatsRange::Year) => Range::Year(today.year()),
+            Some(StatsRange::Month) | None => Range::Month,
+        },
     };
     show(ix, range, LONG_SECS * 2).await
 }
@@ -121,13 +205,48 @@ pub async fn show(ix: &Ix, range: Range, secs: u64) -> Result<()> {
     Ok(())
 }
 
-/// A tab on the stats card was clicked.
+/// The form behind "Choose the days…".
+async fn ask_days(ix: &Ix) -> Result<()> {
+    let today = now(&ix.app).date_naive();
+    let written = |day: NaiveDate| Some(day.format("%b %-d, %Y").to_string());
+    ix.modal(
+        "loski:m:dates",
+        "Stats for the days you choose",
+        vec![
+            cards::text_field(
+                "from",
+                "From",
+                Some("Like Dec 1, 1.12.2026 or yesterday"),
+                "Dec 1",
+                written(today.with_day(1).unwrap_or(today)),
+                40,
+            ),
+            cards::text_field("to", "To", None, "today", written(today), 40),
+        ],
+    )
+    .await
+}
+
+/// That form came back.
+pub async fn choose_days(ix: &Ix, from: &str, to: &str) -> Result<()> {
+    let today = now(&ix.app).date_naive();
+    let range = picked_days(Some(from), Some(to), today)?.unwrap_or(Range::Month);
+    ix.ack().await?;
+    respond(ix, range).await
+}
+
+/// A tab on the stats card was clicked, or another stretch of time picked.
 pub async fn switch_tab(ix: &Ix, key: &str) -> Result<()> {
+    if key == "dates" {
+        return ask_days(ix).await;
+    }
     ix.ack().await?;
     if key == "together" {
         let app = &ix.app;
         let stats = compute(app, Range::AllTime).await;
-        let card = together_card(&app.icons, &stats.together, |id| friend_name(app, id));
+        let card = together_card(&app.icons, &stats.together, stats.today, |id| {
+            friend_name(app, id)
+        });
         app.http
             .interaction(app.app_id)
             .update_response(&ix.token)
@@ -155,18 +274,11 @@ async fn respond(ix: &Ix, range: Range) -> Result<()> {
         .into_iter()
         .map(|bytes| Attachment::from_bytes(picture::FILENAME.to_string(), bytes, 1))
         .collect();
-    app.http
-        .interaction(app.app_id)
-        .update_response(&ix.token)
-        .flags(cards::V2)
-        .attachments(&files)
-        .components(Some(&[card]))
-        .await?;
-    Ok(())
+    ix.reply_files(vec![card], &files).await
 }
 
 /// "31h 12m", "45m", "40s": the headline number on the picture.
-fn short_duration(ms: u64) -> String {
+pub(super) fn short_duration(ms: u64) -> String {
     let secs = ms / 1000;
     match (secs / 3600, secs / 60 % 60) {
         (0, 0) => format!("{secs}s"),
@@ -175,19 +287,27 @@ fn short_duration(ms: u64) -> String {
     }
 }
 
-/// The comparison, short enough for a chip: "+4 hr vs last week".
-fn compared_short(stats: &Stats) -> Option<String> {
-    let (first, last, before) = stats.previous?;
-    if before == 0 {
-        return None;
+/// What the stretch before is called: "November", "2025", "Dec 1–14".
+fn before_name(stats: &Stats, before: &Before) -> String {
+    let (first, last) = (before.first_day, before.last_day);
+    match stats.range {
+        Range::Week => "the week before".to_string(),
+        Range::WholeMonth { .. } => first.format("%B").to_string(),
+        Range::Year(_) if last.ordinal() >= 365 => first.format("%Y").to_string(),
+        Range::Year(_) => format!("{} up to {}", first.format("%Y"), day(last)),
+        _ => days_span(first, last),
     }
+}
+
+/// The comparison, short enough for a chip: "+4 hr vs last week".
+pub(super) fn compared_short(stats: &Stats) -> Option<String> {
+    let before = stats.before()?;
     let then = match stats.range {
         Range::Week => "last week".to_string(),
-        Range::WholeMonth { .. } => first.format("%B").to_string(),
-        Range::Year(_) => first.format("%Y").to_string(),
-        _ => days_span(first, last),
+        Range::Year(_) => before.first_day.format("%Y").to_string(),
+        _ => before_name(stats, before),
     };
-    let diff = stats.listened_ms as i64 - before as i64;
+    let diff = stats.listened_ms as i64 - before.listened_ms as i64;
     Some(match diff {
         d if d.unsigned_abs() < 60_000 => format!("Same as {then}"),
         d if d > 0 => format!("+{} vs {then}", fmt_duration_words(d as u64)),
@@ -196,7 +316,10 @@ fn compared_short(stats: &Stats) -> Option<String> {
 }
 
 /// Downloads a cover thumbnail for the picture; a slow or missing one is left out.
-async fn fetch_cover(http: &reqwest::Client, url: Option<String>) -> Option<image::RgbImage> {
+pub(super) async fn fetch_cover(
+    http: &reqwest::Client,
+    url: Option<String>,
+) -> Option<image::RgbImage> {
     let bytes = http
         .get(url?)
         .timeout(Duration::from_secs(4))
@@ -211,20 +334,65 @@ async fn fetch_cover(http: &reqwest::Client, url: Option<String>) -> Option<imag
         .map(|img| img.to_rgb8())
 }
 
+/// The covers of the top songs, for `drawn_songs`.
+pub(super) async fn top_covers(app: &App, stats: &Stats) -> Vec<Option<image::RgbImage>> {
+    let top = stats.top_songs.iter().take(SHOWN);
+    join_all(top.map(|s| fetch_cover(&app.web, s.cover.clone()))).await
+}
+
+/// The top songs as the pictures list them.
+pub(super) fn drawn_songs(
+    stats: &Stats,
+    covers: Vec<Option<image::RgbImage>>,
+) -> Vec<picture::Song> {
+    stats
+        .top_songs
+        .iter()
+        .take(SHOWN)
+        .zip(covers)
+        .enumerate()
+        .map(|(place, (song, cover))| picture::Song {
+            title: song.title.clone(),
+            artist: song.artists.clone(),
+            plays: plural(song.plays, "play", "plays"),
+            cover,
+            moved: stats.song_moved(place),
+        })
+        .collect()
+}
+
+pub(super) fn drawn_artists(stats: &Stats) -> Vec<picture::Artist> {
+    stats
+        .top_artists
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(place, a)| picture::Artist {
+            name: a.name.clone(),
+            detail: format!(
+                "{} · {}",
+                plural(a.plays, "play", "plays"),
+                fmt_duration_words(a.listened_ms)
+            ),
+            moved: stats.artist_moved(place),
+        })
+        .collect()
+}
+
 /// Draws the stats picture, or None when there's nothing to show yet.
 async fn picture(app: &App, stats: &Stats) -> Option<Vec<u8>> {
     if stats.plays == 0 {
         return None;
     }
-    let top = &stats.top_songs[..stats.top_songs.len().min(SHOWN)];
-    let covers = join_all(top.iter().map(|s| fetch_cover(&app.web, s.cover.clone()))).await;
+    let covers = top_covers(app, stats).await;
 
     let mut chips = Vec::new();
     match stats.range {
-        Range::WholeMonth { .. } | Range::Year(_) if stats.best_streak > 1 => {
-            chips.push(format!("{}-day best streak", stats.best_streak));
+        Range::WholeMonth { .. } | Range::Year(_) | Range::Days { .. } => {
+            if stats.best_streak > 1 {
+                chips.push(format!("{}-day best streak", stats.best_streak));
+            }
         }
-        Range::WholeMonth { .. } | Range::Year(_) => {}
         _ if stats.streak > 1 => chips.push(format!("{}-day streak", stats.streak)),
         _ => {}
     }
@@ -289,29 +457,8 @@ async fn picture(app: &App, stats: &Stats) -> Option<Vec<u8>> {
         ),
         chips,
         bars,
-        songs: top
-            .iter()
-            .zip(covers)
-            .map(|(song, cover)| picture::Song {
-                title: song.title.clone(),
-                artist: song.artists.clone(),
-                plays: plural(song.plays, "play", "plays"),
-                cover,
-            })
-            .collect(),
-        artists: stats
-            .top_artists
-            .iter()
-            .take(3)
-            .map(|a| picture::Artist {
-                name: a.name.clone(),
-                detail: format!(
-                    "{} · {}",
-                    plural(a.plays, "play", "plays"),
-                    fmt_duration_words(a.listened_ms)
-                ),
-            })
-            .collect(),
+        songs: drawn_songs(stats, covers),
+        artists: drawn_artists(stats),
     };
     tokio::task::spawn_blocking(move || picture::render(&picture))
         .await
@@ -360,11 +507,12 @@ pub async fn play_top(ix: &Ix, key: &str) -> Result<()> {
         return Err(oops("Nothing to play yet. Listen to a few songs first."));
     }
     let what = match range {
-        Range::Week => "your top songs this week",
-        Range::Month => "your top songs this month",
-        _ => "your top songs of all time",
+        Range::Week => "your top songs this week".to_string(),
+        Range::Month => "your top songs this month".to_string(),
+        Range::AllTime => "your top songs of all time".to_string(),
+        other => format!("your top songs of {}", range_name(other)),
     };
-    let resolved = core.spotify.load_tracks(uris, what.to_string()).await;
+    let resolved = core.spotify.load_tracks(uris, what).await;
     let card = commands::enqueue(
         app,
         &core,
@@ -378,7 +526,7 @@ pub async fn play_top(ix: &Ix, key: &str) -> Result<()> {
     ix.followup_temp(vec![card], SHORT_SECS).await
 }
 
-fn plural(n: impl Into<u64>, one: &str, many: &str) -> String {
+pub(super) fn plural(n: impl Into<u64>, one: &str, many: &str) -> String {
     let n = n.into();
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -388,14 +536,42 @@ fn day(d: NaiveDate) -> String {
     d.format("%b %-d").to_string()
 }
 
-/// "Oct 15–21", "Sep 28 – Oct 4", or just "Oct 21".
-fn days_span(first: NaiveDate, last: NaiveDate) -> String {
+/// "Oct 15–21", "Sep 28 – Oct 4", "Dec 20, 2025 – Jan 3, 2026", or just
+/// "Oct 21".
+pub(super) fn days_span(first: NaiveDate, last: NaiveDate) -> String {
     if first == last {
         day(first)
+    } else if first.year() != last.year() {
+        format!(
+            "{} – {}",
+            first.format("%b %-d, %Y"),
+            last.format("%b %-d, %Y")
+        )
     } else if first.format("%Y-%m").to_string() == last.format("%Y-%m").to_string() {
         format!("{}–{}", day(first), last.format("%-d"))
     } else {
         format!("{} – {}", day(first), day(last))
+    }
+}
+
+/// `days_span` that always says the year.
+fn days_span_with_year(first: NaiveDate, last: NaiveDate) -> String {
+    let days = days_span(first, last);
+    if first.year() == last.year() {
+        format!("{days}, {}", last.year())
+    } else {
+        days
+    }
+}
+
+/// "November 2026", "2025", "Dec 1–14, 2026": a stretch of time by name.
+fn range_name(range: Range) -> String {
+    match range {
+        Range::WholeMonth { year, month } => NaiveDate::from_ymd_opt(year, month, 1)
+            .map_or_else(String::new, |d| d.format("%B %Y").to_string()),
+        Range::Year(year) => year.to_string(),
+        Range::Days { first, last } => days_span_with_year(first, last),
+        tab => tab.label().to_string(),
     }
 }
 
@@ -413,23 +589,16 @@ fn kicker(stats: &Stats) -> String {
         Range::AllTime => "ALL TIME".to_string(),
         Range::WholeMonth { year, .. } => format!("{month} {year}"),
         Range::Year(year) => format!("YOUR {year} IN MUSIC"),
+        Range::Days { .. } => days_span_with_year(stats.first_day, stats.last_day),
     }
     .to_uppercase()
 }
 
 /// How this stretch compares with the one before it.
 fn compared(stats: &Stats) -> Option<String> {
-    let (first, last, before) = stats.previous?;
-    if before == 0 {
-        return None;
-    }
-    let then = match stats.range {
-        Range::Week => "the week before".to_string(),
-        Range::WholeMonth { .. } => first.format("%B").to_string(),
-        Range::Year(_) => first.format("%Y").to_string(),
-        _ => days_span(first, last),
-    };
-    let diff = stats.listened_ms as i64 - before as i64;
+    let before = stats.before()?;
+    let then = before_name(stats, before);
+    let diff = stats.listened_ms as i64 - before.listened_ms as i64;
     Some(if diff.unsigned_abs() < 60_000 {
         format!("about the same as {then}")
     } else if diff > 0 {
@@ -440,6 +609,68 @@ fn compared(stats: &Stats) -> Option<String> {
             fmt_duration_words(diff.unsigned_abs())
         )
     })
+}
+
+/// Every number next to what it was before: "↑ 4 hr 12 min more (+35%) ·
+/// ↓ 12 fewer plays". None when nothing played before.
+fn versus(stats: &Stats) -> Option<String> {
+    let before = stats.before()?;
+    let (now_ms, then_ms) = (stats.listened_ms, before.listened_ms);
+    let time = if now_ms.abs_diff(then_ms) < 60_000 {
+        "about as much music".to_string()
+    } else {
+        let (arrow, word) = if now_ms > then_ms {
+            ("↑", "more")
+        } else {
+            ("↓", "less")
+        };
+        // Percentages of next to nothing say nothing.
+        let percent = if then_ms >= 600_000 {
+            let change = (now_ms as f64 / then_ms as f64 - 1.0) * 100.0;
+            format!(" ({change:+.0}%)")
+        } else {
+            String::new()
+        };
+        format!(
+            "{arrow} **{}** {word}{percent}",
+            fmt_duration_words(now_ms.abs_diff(then_ms))
+        )
+    };
+    let count = |now: u64, then: u64, one: &str, many: &str| {
+        let diff = now.abs_diff(then);
+        let noun = if diff == 1 { one } else { many };
+        match now.cmp(&then) {
+            std::cmp::Ordering::Greater => format!("↑ **{diff}** more {noun}"),
+            std::cmp::Ordering::Less => format!("↓ **{diff}** fewer {noun}"),
+            std::cmp::Ordering::Equal => format!("as many {many}"),
+        }
+    };
+    let lines = [
+        time,
+        count(stats.plays.into(), before.plays.into(), "play", "plays"),
+        count(stats.songs as u64, before.songs as u64, "song", "songs"),
+        count(
+            stats.artists as u64,
+            before.artists as u64,
+            "artist",
+            "artists",
+        ),
+    ];
+    Some(format!(
+        "-# COMPARED WITH {}\n{}",
+        before_name(stats, before).to_uppercase(),
+        lines.join(" · ")
+    ))
+}
+
+/// " ↑2", " ↓1" or " new" after a place in a list; nothing for one kept.
+pub(super) fn moved_words(moved: Option<Moved>) -> String {
+    match moved {
+        Some(Moved::Up(n)) => format!(" ↑{n}"),
+        Some(Moved::Down(n)) => format!(" ↓{n}"),
+        Some(Moved::New) => " new".to_string(),
+        Some(Moved::Same) | None => String::new(),
+    }
 }
 
 /// One block character per bar, tallest for the busiest.
@@ -499,7 +730,7 @@ fn tabs(icons: &Icons, active: &str, play: Option<bool>) -> Component {
     let mut buttons: Vec<Component> = Range::TABS
         .iter()
         .map(|range| (range.key(), range.label()))
-        .chain([("together", "Together")])
+        .chain([("together".to_string(), "Together")])
         .map(|(key, label)| {
             let style = if key == active {
                 ButtonStyle::Primary
@@ -522,6 +753,52 @@ fn tabs(icons: &Icons, active: &str, play: Option<bool>) -> Component {
     cards::row(buttons)
 }
 
+/// The menu under the tabs: other stretches of time, and days of your own.
+/// `active` is picked in it when it's not one of the tabs.
+fn other_days(active: &str, today: NaiveDate) -> Component {
+    let year = today.year();
+    let thirty = Range::Days {
+        first: today - Days::new(29),
+        last: today,
+    };
+    let mut choices = vec![("Last 30 days".to_string(), thirty.key())];
+    for range in [last_month(today), Range::Year(year), Range::Year(year - 1)] {
+        let so_far = if range == Range::Year(year) {
+            " so far"
+        } else {
+            ""
+        };
+        choices.push((format!("{}{so_far}", range_name(range)), range.key()));
+    }
+    // Days of your own, or an older month, while they're on the card.
+    let shown = Range::from_key(active).filter(|range| !Range::TABS.contains(range));
+    if let Some(range) = shown
+        && !choices.iter().any(|(_, key)| key == active)
+    {
+        choices.insert(0, (range_name(range), active.to_string()));
+    }
+    let mut options: Vec<_> = choices
+        .into_iter()
+        .map(|(label, key)| {
+            let mut option = cards::option(label, key.clone(), None, None);
+            option.default = key == active;
+            option
+        })
+        .collect();
+    options.push(cards::option(
+        "Choose the days…",
+        "dates",
+        Some("From one day to another, like Dec 1 to Dec 14".to_string()),
+        None,
+    ));
+    cards::row(vec![cards::select(
+        "loski:stats:pick",
+        "Another stretch of time",
+        false,
+        options,
+    )])
+}
+
 /// "-# TOP GENRES" and the first few, or None while none are known.
 fn genres_text(stats: &Stats) -> Option<String> {
     if stats.top_genres.is_empty() {
@@ -542,6 +819,7 @@ pub fn stats_card(icons: &Icons, stats: &Stats, picture: Option<&str>) -> Compon
     let mut parts = match picture {
         Some(url) if stats.plays > 0 => {
             let mut parts = vec![cards::image(url, &alt_text(stats))];
+            parts.extend(versus(stats).map(cards::text));
             parts.extend(genres_text(stats).map(cards::text));
             parts
         }
@@ -554,7 +832,9 @@ pub fn stats_card(icons: &Icons, stats: &Stats, picture: Option<&str>) -> Compon
         }
     };
     parts.push(cards::divider());
-    parts.push(tabs(icons, stats.range.key(), Some(stats.plays > 0)));
+    let active = stats.range.key();
+    parts.push(tabs(icons, &active, Some(stats.plays > 0)));
+    parts.push(other_days(&active, stats.today));
     cards::card(Some(color::BRAND), parts)
 }
 
@@ -562,6 +842,7 @@ pub fn stats_card(icons: &Icons, stats: &Stats, picture: Option<&str>) -> Compon
 pub fn together_card(
     icons: &Icons,
     together: &[Together],
+    today: NaiveDate,
     name: impl Fn(u64) -> String,
 ) -> Component {
     let mut parts = vec![cards::text(format!(
@@ -605,6 +886,7 @@ pub fn together_card(
     }
     parts.push(cards::divider());
     parts.push(tabs(icons, "together", None));
+    parts.push(other_days("together", today));
     cards::card(Some(color::BRAND), parts)
 }
 
@@ -625,6 +907,9 @@ pub fn recap_card(icons: &Icons, stats: &Stats, picture: Option<&str>) -> Compon
             parts
         }
     };
+    if picture.is_some() {
+        parts.extend(versus(stats).map(cards::text));
+    }
     parts.push(cards::divider());
     parts.push(cards::text(
         "-# Use `/stats` in your server to see this week or all time.",
@@ -637,7 +922,7 @@ pub(super) fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(digit);
@@ -937,6 +1222,7 @@ fn summary(icons: &Icons, stats: &Stats) -> Component {
         let empty = match stats.range {
             Range::Week => "Nothing in the last 7 days yet.",
             Range::Month => "Nothing this month yet.",
+            Range::Days { .. } | Range::WholeMonth { .. } => "Nothing played on those days.",
             _ => "Nothing yet.",
         };
         return cards::text(format!(
@@ -947,10 +1233,11 @@ fn summary(icons: &Icons, stats: &Stats) -> Component {
 
     let mut facts = Vec::new();
     match stats.range {
-        Range::WholeMonth { .. } | Range::Year(_) if stats.best_streak > 1 => {
-            facts.push(format!("🔥 {}-day streak at best", stats.best_streak));
+        Range::WholeMonth { .. } | Range::Year(_) | Range::Days { .. } => {
+            if stats.best_streak > 1 {
+                facts.push(format!("🔥 {}-day streak at best", stats.best_streak));
+            }
         }
-        Range::WholeMonth { .. } | Range::Year(_) => {}
         _ if stats.streak > 1 => {
             let mut streak = format!("🔥 {}-day streak", stats.streak);
             if stats.best_streak > stats.streak {
@@ -992,12 +1279,13 @@ fn details(stats: &Stats) -> Vec<Component> {
         .enumerate()
         .map(|(i, s)| {
             format!(
-                "`{}` [**{}**](https://open.spotify.com/track/{}) · {} · {}",
+                "`{}` [**{}**](https://open.spotify.com/track/{}) · {} · {}{}",
                 i + 1,
                 escape_md(&truncate(&s.title, 48)),
                 s.track_id(),
                 escape_md(&truncate(&s.artists, 32)),
-                plural(s.plays, "play", "plays")
+                plural(s.plays, "play", "plays"),
+                moved_words(stats.song_moved(i))
             )
         })
         .collect();
@@ -1008,11 +1296,12 @@ fn details(stats: &Stats) -> Vec<Component> {
         .enumerate()
         .map(|(i, a)| {
             format!(
-                "`{}` **{}** · {} · {}",
+                "`{}` **{}** · {} · {}{}",
                 i + 1,
                 escape_md(&truncate(&a.name, 48)),
                 plural(a.plays, "play", "plays"),
-                fmt_duration_words(a.listened_ms)
+                fmt_duration_words(a.listened_ms),
+                moved_words(stats.artist_moved(i))
             )
         })
         .collect();
@@ -1092,6 +1381,9 @@ mod tests {
         assert_eq!(days_span(d(10, 15), d(10, 21)), "Oct 15–21");
         assert_eq!(days_span(d(9, 28), d(10, 4)), "Sep 28 – Oct 4");
         assert_eq!(days_span(d(10, 21), d(10, 21)), "Oct 21");
+        let last_year = NaiveDate::from_ymd_opt(2025, 12, 20).unwrap();
+        assert_eq!(days_span(last_year, d(1, 3)), "Dec 20, 2025 – Jan 3, 2026");
+        assert_eq!(days_span_with_year(d(12, 1), d(12, 14)), "Dec 1–14, 2026");
         let bars: Vec<Bar> = [0, 10, 60, 30]
             .into_iter()
             .map(|ms| Bar {
@@ -1108,5 +1400,27 @@ mod tests {
         assert_eq!(thousands(41_230), "41,230");
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1_000_000), "1,000,000");
+    }
+
+    #[test]
+    fn days_typed_by_hand_become_a_range() {
+        let d = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+        let today = d(12, 23);
+        let days = |from, to| picked_days(from, to, today);
+        let range = |first, last| Some(Range::Days { first, last });
+        assert_eq!(days(None, None).unwrap(), None);
+        assert_eq!(days(Some("Dec 1"), None).unwrap(), range(d(12, 1), today));
+        // Backwards is fine, and the future is cut off.
+        assert_eq!(
+            days(Some("14.12"), Some("1.12")).unwrap(),
+            range(d(12, 1), d(12, 14))
+        );
+        assert_eq!(
+            days(Some("1.12"), Some("31.12.2026")).unwrap(),
+            range(d(12, 1), today)
+        );
+        assert!(days(Some("soon"), None).is_err());
+        assert!(days(None, Some("today")).is_err());
+        assert!(days(Some("2027-01-05"), Some("2027-01-09")).is_err());
     }
 }

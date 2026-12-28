@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use librespot_core::{SpotifyId, SpotifyUri};
-use rand::seq::SliceRandom;
 use twilight_interactions::command::{CommandModel, CreateCommand};
 use twilight_model::application::{
     command::CommandOptionChoice,
@@ -245,7 +244,7 @@ pub async fn load(
         .load_tracks(uris, format!("your mix **{}**", escape_md(&mix.name)))
         .await;
     if shuffle {
-        resolved.tracks.shuffle(&mut rand::rng());
+        core.engine.shuffle_tracks(&mut resolved.tracks);
     }
     let missing = mix.tracks.len().saturating_sub(resolved.tracks.len());
     let note = (missing > 0).then(|| {
@@ -445,10 +444,11 @@ pub async fn rename(ix: &Ix, old: &str, new: &str) -> Result<()> {
         .await
 }
 
-/// What you've typed so far into a mix name, wherever it sits in the command.
-fn focused(options: &[CommandDataOption]) -> Option<&str> {
+/// The option you're typing in and what's there so far, wherever it sits in
+/// the command.
+pub(super) fn focused(options: &[CommandDataOption]) -> Option<(&str, &str)> {
     options.iter().find_map(|option| match &option.value {
-        CommandOptionValue::Focused(value, _) => Some(value.as_str()),
+        CommandOptionValue::Focused(value, _) => Some((option.name.as_str(), value.as_str())),
         CommandOptionValue::SubCommand(inner) | CommandOptionValue::SubCommandGroup(inner) => {
             focused(inner)
         }
@@ -458,7 +458,7 @@ fn focused(options: &[CommandDataOption]) -> Option<&str> {
 
 pub fn autocomplete(app: &App, data: &CommandData) -> Vec<CommandOptionChoice> {
     let wanted = focused(&data.options)
-        .unwrap_or_default()
+        .map_or("", |(_, typed)| typed)
         .trim()
         .to_lowercase();
     app.store

@@ -124,9 +124,11 @@ impl Pipe {
         let data = if st.trim_budget > 0 {
             let frames = data.len() / CHANNELS;
             let silent = data
-                .chunks_exact(CHANNELS)
+                .as_chunks::<CHANNELS>()
+                .0
+                .iter()
                 .take(st.trim_budget)
-                .take_while(|frame| is_silent(frame))
+                .take_while(|frame| is_silent(&frame[..]))
                 .count();
             st.trimmed += silent;
             if silent == frames && silent < st.trim_budget {
@@ -218,7 +220,7 @@ impl Pipe {
         for (o, s) in out.iter_mut().zip(st.samples.drain(..n)) {
             *o = s;
         }
-        for frame in out[..n].chunks_exact_mut(CHANNELS) {
+        for frame in out[..n].as_chunks_mut::<CHANNELS>().0 {
             if st.tail > 0 {
                 st.tail -= CHANNELS;
             } else if st.fade_in > 0 {
@@ -487,7 +489,13 @@ impl MixReader {
         let duck_up = -DUCK_DB / (DUCK_RETURN_SECS * SAMPLE_RATE as f32);
 
         let gate_step = 1.0 / controls.gate_ramp_frames;
-        for (i, f) in self.frame.chunks_exact_mut(CHANNELS).enumerate() {
+        for (i, f) in self
+            .frame
+            .as_chunks_mut::<CHANNELS>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             // About 10 ms to settle: no zipper noise when the volume changes.
             self.volume += (controls.volume - self.volume) * 0.0025;
             self.gate = if self.gate < controls.gate_target {
@@ -650,7 +658,9 @@ mod tests {
             filled += reader.read(&mut bytes[filled..]).unwrap();
         }
         bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect()
     }
@@ -739,7 +749,9 @@ mod tests {
         assert_eq!(stereo.len(), 4_410 * CHANNELS);
         // Away from the edges it's the same tone at 44.1 kHz, in both ears.
         for (i, frame) in stereo
-            .chunks_exact(CHANNELS)
+            .as_chunks::<CHANNELS>()
+            .0
+            .iter()
             .enumerate()
             .skip(100)
             .take(4_200)
@@ -844,7 +856,8 @@ mod tests {
         mixer.set_filter(Filter::EightD);
         let mut reader = MixReader::new(mixer);
         let out = read_samples(&mut reader, 22_050 * CHANNELS);
-        let (left, right): (Vec<f32>, Vec<f32>) = out.chunks_exact(2).map(|f| (f[0], f[1])).unzip();
+        let (left, right): (Vec<f32>, Vec<f32>) =
+            out.as_chunks::<2>().0.iter().map(|f| (f[0], f[1])).unzip();
         assert_ne!(left, right, "8D makes the ears differ");
     }
 

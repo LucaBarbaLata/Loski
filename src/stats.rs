@@ -31,23 +31,47 @@ pub enum Range {
     },
     /// A calendar year (so far, if it's this one), for Loski Wrapped.
     Year(i32),
+    /// The days you picked, both included.
+    Days {
+        first: NaiveDate,
+        last: NaiveDate,
+    },
 }
 
 impl Range {
     pub const TABS: [Range; 3] = [Range::Week, Range::Month, Range::AllTime];
 
-    pub fn key(self) -> &'static str {
+    /// As buttons know it: "week", "2026-11", "2026" or
+    /// "2026-12-01_2026-12-14".
+    pub fn key(self) -> String {
         match self {
-            Range::Week => "week",
-            Range::Month => "month",
-            Range::AllTime => "all",
-            Range::WholeMonth { .. } => "recap",
-            Range::Year(_) => "year",
+            Range::Week => "week".to_string(),
+            Range::Month => "month".to_string(),
+            Range::AllTime => "all".to_string(),
+            Range::WholeMonth { year, month } => format!("{year:04}-{month:02}"),
+            Range::Year(year) => format!("{year:04}"),
+            Range::Days { first, last } => format!("{first}_{last}"),
         }
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
-        Self::TABS.into_iter().find(|r| r.key() == key)
+        if let Some(tab) = Self::TABS.into_iter().find(|r| r.key() == key) {
+            return Some(tab);
+        }
+        if let Some((first, last)) = key.split_once('_') {
+            return Some(Range::Days {
+                first: first.parse().ok()?,
+                last: last.parse().ok()?,
+            });
+        }
+        if let Some((year, month)) = key.split_once('-') {
+            let first = NaiveDate::from_ymd_opt(year.parse().ok()?, month.parse().ok()?, 1)?;
+            return Some(Range::WholeMonth {
+                year: first.year(),
+                month: first.month(),
+            });
+        }
+        key.parse().ok().map(Range::Year)
     }
 
     pub fn label(self) -> &'static str {
@@ -57,6 +81,7 @@ impl Range {
             Range::AllTime => "All time",
             Range::WholeMonth { .. } => "Recap",
             Range::Year(_) => "Year",
+            Range::Days { .. } => "Days",
         }
     }
 }
@@ -102,9 +127,46 @@ pub struct Bar {
     pub listened_ms: u64,
 }
 
+/// The same stretch of time just before, to compare with.
+#[derive(Debug, Clone)]
+pub struct Before {
+    pub first_day: NaiveDate,
+    pub last_day: NaiveDate,
+    pub plays: u32,
+    pub listened_ms: u64,
+    pub songs: usize,
+    pub artists: usize,
+    /// Where each song (by URI) and artist (by name) stood, from 0.
+    song_places: HashMap<String, usize>,
+    artist_places: HashMap<String, usize>,
+}
+
+/// How a place in a chart changed since the stretch before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moved {
+    Up(usize),
+    Down(usize),
+    Same,
+    /// It wasn't in the chart then.
+    New,
+}
+
+impl Moved {
+    pub fn between(before: Option<usize>, now: usize) -> Self {
+        match before {
+            None => Moved::New,
+            Some(before) if before > now => Moved::Up(before - now),
+            Some(before) if before < now => Moved::Down(now - before),
+            Some(_) => Moved::Same,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Stats {
     pub range: Range,
+    /// Today, where you are.
+    pub today: NaiveDate,
     /// The days counted, both included.
     pub first_day: NaiveDate,
     pub last_day: NaiveDate,
@@ -125,8 +187,8 @@ pub struct Stats {
     pub best_streak: u32,
     /// The hour of the day you listen most, 0 to 23.
     pub peak_hour: Option<u32>,
-    /// The same stretch just before this one, and how much you listened then.
-    pub previous: Option<(NaiveDate, NaiveDate, u64)>,
+    /// The same stretch just before this one.
+    pub previous: Option<Before>,
     /// The day you listened most, and how long.
     pub best_day: Option<(NaiveDate, u64)>,
     /// Genres by listening time, most first (only artists with known genres).
@@ -136,6 +198,33 @@ pub struct Stats {
     /// How long Loski played music in these days, anyone listening or not
     /// (see `played_in`).
     pub loski_ms: u64,
+}
+
+impl Stats {
+    /// The stretch before, if anything played in it.
+    pub fn before(&self) -> Option<&Before> {
+        self.previous.as_ref().filter(|b| b.plays > 0)
+    }
+
+    /// How the song at `place` (from 0) moved in the chart since then.
+    pub fn song_moved(&self, place: usize) -> Option<Moved> {
+        let song = self.top_songs.get(place)?;
+        let before = self.before()?;
+        Some(Moved::between(
+            before.song_places.get(&song.uri).copied(),
+            place,
+        ))
+    }
+
+    /// The same for the artist at `place`.
+    pub fn artist_moved(&self, place: usize) -> Option<Moved> {
+        let artist = self.top_artists.get(place)?;
+        let before = self.before()?;
+        Some(Moved::between(
+            before.artist_places.get(&artist.name).copied(),
+            place,
+        ))
+    }
 }
 
 /// How long Loski played from `first` to `last` (both included) in `tz`:
@@ -160,7 +249,8 @@ struct Play<'a> {
     ms: u64,
 }
 
-fn listened(entry: &HistoryEntry) -> u64 {
+/// How long a play counts for.
+pub fn listened(entry: &HistoryEntry) -> u64 {
     entry.listened_ms.unwrap_or(LEGACY_LISTEN_MS)
 }
 
@@ -207,12 +297,20 @@ fn span(range: Range, today: NaiveDate, first_play: Option<NaiveDate>) -> Span {
         Range::Year(year) => {
             let first = NaiveDate::from_ymd_opt(year, 1, 1).unwrap_or(today);
             let end = NaiveDate::from_ymd_opt(year, 12, 31).unwrap_or(today);
-            let previous = NaiveDate::from_ymd_opt(year - 1, 1, 1).zip(NaiveDate::from_ymd_opt(
-                year - 1,
-                12,
-                31,
-            ));
-            (first, end.min(today.max(first)), previous)
+            let last = end.min(today.max(first));
+            // A year that isn't over yet goes against as much of the last one.
+            let previous = first
+                .checked_sub_months(Months::new(12))
+                .zip(last.checked_sub_months(Months::new(12)));
+            (first, last, previous)
+        }
+        Range::Days { first, last } => {
+            let (first, last) = (first.min(last), first.max(last));
+            let length = Days::new((last - first).num_days() as u64 + 1);
+            let previous = first
+                .checked_sub_days(length)
+                .zip(last.checked_sub_days(length));
+            (first, last, previous)
         }
     }
 }
@@ -272,6 +370,57 @@ fn ranked_songs(songs: HashMap<&str, TopSong>) -> Vec<TopSong> {
     top
 }
 
+/// Adds one play to each of the song's artists.
+fn tally_artists<'a>(artists: &mut HashMap<&'a str, TopArtist>, entry: &'a HistoryEntry, ms: u64) {
+    for name in entry.artist_names() {
+        let artist = artists.entry(name).or_insert_with(|| TopArtist {
+            name: name.to_string(),
+            plays: 0,
+            listened_ms: 0,
+        });
+        artist.plays += 1;
+        artist.listened_ms += ms;
+    }
+}
+
+fn ranked_artists(artists: HashMap<&str, TopArtist>) -> Vec<TopArtist> {
+    let mut top: Vec<TopArtist> = artists.into_values().collect();
+    top.sort_by(|a, b| (b.plays, b.listened_ms, &a.name).cmp(&(a.plays, a.listened_ms, &b.name)));
+    top
+}
+
+/// What played from `first` to `last`, for comparing a later stretch with.
+fn before(plays: &[Play], first: NaiveDate, last: NaiveDate) -> Before {
+    let mut songs: HashMap<&str, TopSong> = HashMap::new();
+    let mut artists: HashMap<&str, TopArtist> = HashMap::new();
+    let (mut count, mut total) = (0, 0);
+    for play in plays.iter().filter(|p| p.day >= first && p.day <= last) {
+        count += 1;
+        total += play.ms;
+        tally_song(&mut songs, play.entry, play.ms);
+        tally_artists(&mut artists, play.entry, play.ms);
+    }
+    let (songs, artists) = (ranked_songs(songs), ranked_artists(artists));
+    Before {
+        first_day: first,
+        last_day: last,
+        plays: count,
+        listened_ms: total,
+        songs: songs.len(),
+        artists: artists.len(),
+        song_places: songs
+            .into_iter()
+            .enumerate()
+            .map(|(place, song)| (song.uri, place))
+            .collect(),
+        artist_places: artists
+            .into_iter()
+            .enumerate()
+            .map(|(place, artist)| (artist.name, place))
+            .collect(),
+    }
+}
+
 /// Counts what played in `range`. `genres` holds what's known about each
 /// artist's genres (see `genres.rs`).
 pub fn compute(
@@ -314,15 +463,9 @@ pub fn compute(
         hours[play.hour as usize] += play.ms;
         *by_day.entry(play.day).or_default() += play.ms;
         tally_song(&mut songs, entry, play.ms);
+        tally_artists(&mut artists, entry, play.ms);
 
         for name in entry.artist_names() {
-            let artist = artists.entry(name).or_insert_with(|| TopArtist {
-                name: name.to_string(),
-                plays: 0,
-                listened_ms: 0,
-            });
-            artist.plays += 1;
-            artist.listened_ms += play.ms;
             if let Some(known) = genres.get(&name.to_lowercase()) {
                 // The artist's main genres; the rest are often too broad.
                 for genre in known.iter().take(2) {
@@ -342,9 +485,7 @@ pub fn compute(
     let distinct_songs = songs.len();
     let distinct_artists = artists.len();
     let top_songs = ranked_songs(songs);
-    let mut top_artists: Vec<TopArtist> = artists.into_values().collect();
-    top_artists
-        .sort_by(|a, b| (b.plays, b.listened_ms, &a.name).cmp(&(a.plays, a.listened_ms, &b.name)));
+    let top_artists = ranked_artists(artists);
     let mut top_genres: Vec<(String, u64)> = genre_ms
         .into_iter()
         .map(|(genre, ms)| (genre.to_string(), ms))
@@ -369,10 +510,11 @@ pub fn compute(
         .max_by_key(|(day, ms)| (**ms, std::cmp::Reverse(**day)))
         .map(|(day, ms)| (*day, *ms));
 
-    // All time goes by month once there are a couple of months to show; a
-    // year always does.
+    // Long stretches go by month once there are a couple of months to show;
+    // a year always does.
     let monthly_bars = matches!(range, Range::Year(_))
-        || (range == Range::AllTime && (last_day - first_day).num_days() > 62);
+        || (matches!(range, Range::AllTime | Range::Days { .. })
+            && (last_day - first_day).num_days() > 62);
     let bars = if monthly_bars {
         let mut months: Vec<NaiveDate> = Vec::new();
         let mut month = first_of_month(first_day);
@@ -411,17 +553,11 @@ pub fn compute(
             .unwrap_or(0)
     });
 
-    let previous = previous.map(|(first, last)| {
-        let ms = plays
-            .iter()
-            .filter(|p| p.day >= first && p.day <= last)
-            .map(|p| p.ms)
-            .sum();
-        (first, last, ms)
-    });
+    let previous = previous.map(|(first, last)| before(&plays, first, last));
 
     Stats {
         range,
+        today,
         first_day,
         last_day,
         plays: count,
@@ -558,6 +694,8 @@ mod tests {
             listened_ms: Some(minutes * 60_000),
             with: Vec::new(),
             requested_by: None,
+            without_you: false,
+            guild: None,
         }
     }
 
@@ -611,7 +749,10 @@ mod tests {
         assert_eq!(stats.best_streak, 3);
         assert_eq!(stats.peak_hour, Some(23));
         // 8 to 14 October: only the 14th had music.
-        assert_eq!(stats.previous.map(|p| p.2), Some(3 * 60_000));
+        assert_eq!(
+            stats.before().map(|b| (b.plays, b.listened_ms)),
+            Some((1, 3 * 60_000))
+        );
     }
 
     #[test]
@@ -620,8 +761,9 @@ mod tests {
         assert_eq!(month.plays, 8);
         assert_eq!(month.bars.len(), 21);
         assert_eq!(month.best_streak, 4);
-        let (first, last, _) = month.previous.unwrap();
-        assert_eq!((first.month(), first.day(), last.day()), (9, 1, 21));
+        let before = month.previous.unwrap();
+        assert_eq!((before.first_day.month(), before.first_day.day()), (9, 1));
+        assert_eq!(before.last_day.day(), 21);
 
         // Three weeks of history: still charted day by day.
         let all = compute(&history(), Range::AllTime, now(), &GenreMap::new());
@@ -636,6 +778,92 @@ mod tests {
         assert_eq!(all.bars.len(), 12);
         assert_eq!(all.bars[0].first_day.month(), 10);
         assert_eq!(all.bars[0].listened_ms, all.listened_ms);
+    }
+
+    #[test]
+    fn days_you_pick_compare_with_as_many_before() {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 10, d).unwrap();
+        let range = Range::Days {
+            first: day(19),
+            last: day(21),
+        };
+        let stats = compute(&history(), range, now(), &GenreMap::new());
+        assert_eq!((stats.first_day, stats.last_day), (day(19), day(21)));
+        assert_eq!(stats.bars.len(), 3);
+        let before = stats.before().unwrap();
+        assert_eq!((before.first_day, before.last_day), (day(16), day(18)));
+        // The other way around is the same days.
+        let swapped = Range::Days {
+            first: day(21),
+            last: day(19),
+        };
+        let swapped = compute(&history(), swapped, now(), &GenreMap::new());
+        assert_eq!(swapped.plays, stats.plays);
+    }
+
+    #[test]
+    fn songs_and_artists_move_in_the_chart() {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 10, d).unwrap();
+        let history = [
+            // Before: a twice, b once.
+            entry(at(10, 9), "a", &["A"], 3),
+            entry(at(10, 10), "a", &["A"], 3),
+            entry(at(10, 11), "b", &["B"], 3),
+            // Now: b three times, c twice, a once.
+            entry(at(12, 9), "b", &["B"], 3),
+            entry(at(12, 10), "b", &["B"], 3),
+            entry(at(12, 11), "b", &["B"], 3),
+            entry(at(12, 12), "c", &["C"], 3),
+            entry(at(12, 13), "c", &["C"], 3),
+            entry(at(12, 14), "a", &["A"], 3),
+        ];
+        let range = Range::Days {
+            first: day(12),
+            last: day(13),
+        };
+        let stats = compute(&history, range, now(), &GenreMap::new());
+        let moves: Vec<_> = (0..4).map(|place| stats.song_moved(place)).collect();
+        assert_eq!(
+            moves,
+            [
+                Some(Moved::Up(1)),
+                Some(Moved::New),
+                Some(Moved::Down(2)),
+                None
+            ]
+        );
+        assert_eq!(stats.artist_moved(0), Some(Moved::Up(1)));
+        // Nothing before the first days to compare with.
+        let first = Range::Days {
+            first: day(10),
+            last: day(10),
+        };
+        let first = compute(&history, first, now(), &GenreMap::new());
+        assert!(first.before().is_none() && first.song_moved(0).is_none());
+    }
+
+    #[test]
+    fn ranges_survive_a_button() {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        for range in [
+            Range::Week,
+            Range::Month,
+            Range::AllTime,
+            Range::WholeMonth {
+                year: 2026,
+                month: 2,
+            },
+            Range::Year(2025),
+            Range::Days {
+                first: day(1),
+                last: day(14),
+            },
+        ] {
+            assert_eq!(Range::from_key(&range.key()), Some(range));
+        }
+        for broken in ["", "2026-13", "together", "2026-12-01_", "x_y"] {
+            assert_eq!(Range::from_key(broken), None, "{broken}");
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ use super::{Deck, Engine, Inner, Mode, Notice, Repeat, Status, player_config};
 use crate::{
     audio::{Mixer, PipeSink},
     dsp::Filter,
+    store::Crossfade,
     track::TrackInfo,
 };
 
@@ -94,7 +95,7 @@ pub(super) fn same_album(a: &TrackInfo, b: &TrackInfo) -> bool {
 impl Inner {
     /// Whether moving to `next` should crossfade rather than play gapless.
     pub(super) fn will_crossfade_into(&self, next: &TrackInfo) -> bool {
-        self.settings.crossfade_secs > 0
+        self.settings.crossfade() != Crossfade::Off
             && self.queue.repeat != Repeat::Track
             && !self.sleep.after_song
             && !self.queue.current().is_some_and(|c| same_album(c, next))

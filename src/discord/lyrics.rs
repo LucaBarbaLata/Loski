@@ -691,7 +691,9 @@ pub async fn lyrics(ix: &Ix, cmd: LyricsCmd) -> Result<()> {
             .first()
             .cloned()
             .ok_or_else(|| oops("I couldn't find that song."))?,
-        Lookup::Track(id) => resolve(&core, Lookup::Track(id)).await?,
+        lookup @ (Lookup::Track(_) | Lookup::ShortLink(_) | Lookup::Elsewhere(_)) => {
+            resolve(&core, lookup).await?
+        }
         _ => {
             return Err(oops(
                 "Lyrics are for one song. Paste a song link or type its name.",

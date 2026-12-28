@@ -149,18 +149,27 @@ async fn find_song(app: &App, song: &str) -> Result<TrackInfo> {
             .first()
             .cloned()
             .ok_or_else(|| oops(personality::nothing_found())),
-        Lookup::Track(id) => core
-            .spotify
-            .resolve(Lookup::Track(id))
-            .await
-            .map_err(|e| oops(format!("Hmm, {e}")))?
-            .and_then(|r| r.tracks.into_iter().next())
-            .ok_or_else(|| oops(personality::nothing_found())),
-        _ => Err(oops(
-            "Requests are one song at a time. Paste a song link or type its name.",
-        )),
+        lookup @ (Lookup::Track(_) | Lookup::ShortLink(_) | Lookup::Elsewhere(_)) => {
+            let found = core
+                .spotify
+                .resolve(lookup)
+                .await
+                .map_err(|e| oops(format!("Hmm, {e}")))?
+                .ok_or_else(|| oops(personality::nothing_found()))?;
+            if found.source.is_some() {
+                return Err(oops(ONE_SONG));
+            }
+            found
+                .tracks
+                .into_iter()
+                .next()
+                .ok_or_else(|| oops(personality::nothing_found()))
+        }
+        _ => Err(oops(ONE_SONG)),
     }
 }
+
+const ONE_SONG: &str = "Requests are one song at a time. Paste a song link or type its name.";
 
 pub async fn request(ix: &Ix, cmd: RequestCmd) -> Result<()> {
     let app = &ix.app;

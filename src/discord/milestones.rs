@@ -15,11 +15,11 @@ use crate::{
     util::{escape_md, truncate},
 };
 
-const HOURS: [u64; 10] = [10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000];
-const SONGS: [u64; 9] = [
+pub(super) const HOURS: [u64; 10] = [10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000];
+pub(super) const SONGS: [u64; 9] = [
     100, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000,
 ];
-const STREAKS: [u64; 7] = [7, 14, 30, 50, 100, 200, 365];
+pub(super) const STREAKS: [u64; 7] = [7, 14, 30, 50, 100, 200, 365];
 /// What's been celebrated so far.
 const MARKER: &str = "milestones.json";
 
@@ -32,7 +32,7 @@ pub struct Reached {
 }
 
 /// The highest of `thresholds` that `value` has reached (0 for none).
-fn highest(thresholds: &[u64], value: u64) -> u64 {
+pub(super) fn highest(thresholds: &[u64], value: u64) -> u64 {
     thresholds
         .iter()
         .copied()

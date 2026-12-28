@@ -4,9 +4,9 @@ Loski runs anywhere Docker does: your own computer, a server, a Raspberry Pi or 
 
 | Where | How | |
 | --- | --- | --- |
-| A Windows PC | The `loski` launcher | [Windows](#windows) |
-| A Mac | The `loski.sh` launcher | [macOS](#macos) |
-| A Linux desktop | The `loski.sh` launcher | [Linux](#linux) |
+| A Windows PC | One command, then the `loski` launcher | [Windows](#windows) |
+| A Mac | One command, then the `loski.sh` launcher | [macOS](#macos) |
+| A Linux desktop | One command, then the `loski.sh` launcher | [Linux](#linux) |
 | A server or VPS | Docker Compose, keys in `.env` | [A server or VPS](#a-server-or-vps) |
 | A Raspberry Pi | Either of the two above | [Raspberry Pi](#raspberry-pi) |
 | A NAS or a Docker app | A compose stack | [A NAS, Portainer and friends](#a-nas-portainer-and-friends) |
@@ -18,48 +18,49 @@ Loski runs anywhere Docker does: your own computer, a server, a Raspberry Pi or 
 - **Spotify Premium.** Spotify only streams to Premium accounts.
 - **Docker.** Docker Desktop on Windows and macOS, Docker Engine with the Compose plugin on Linux ([docs.docker.com/engine/install](https://docs.docker.com/engine/install/)).
 - **A 64-bit computer.** Loski's image comes for `linux/amd64` (Intel and AMD) and `linux/arm64` (a Raspberry Pi 4 or 5, Apple Silicon, ARM servers). Docker picks the right one.
-- **For voice commands (optional):** an Intel or AMD processor with AVX2 (most from the last ten years) or a 64-bit ARM one, and 60 MB for the speech model (31 MB for the Quick one, for slower computers), downloaded when you turn them on in `/voice`. Talking back needs another 60 MB for its voice, downloaded when you pick one.
+- **For voice commands (optional):** an Intel or AMD processor with AVX2 (most from the last ten years) or a 64-bit ARM one, and 60 MB for the speech model (31 MB more for a quicker one on a slow computer), downloaded when you turn them on in `/voice`. It takes about 130 MB of memory while someone Loski listens to is in its call. Talking back needs another 105 MB for a voice, downloaded when you pick one, and up to 400 MB of memory while someone Loski listens to is in its call.
 - **Two sets of keys:** a Discord bot and a Spotify app. The setup page walks you through them, and so does [Your keys](#your-keys).
 
 ## Windows
 
 1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/).
-2. Get Loski: clone the repo, or on GitHub click **Code → Download ZIP** and unzip it.
-3. In that folder, in PowerShell:
+2. In PowerShell:
 
    ```powershell
-   .\loski start
+   irm https://raw.githubusercontent.com/LucaBarbaLata/Loski/main/scripts/install.ps1 | iex
    ```
 
-   It starts Docker Desktop if needed, downloads Loski the first time, and opens the setup page at http://127.0.0.1:5588.
+   It puts Loski in a `Loski` folder in your user folder, starts Docker Desktop if needed, downloads the image, and opens the setup page at http://127.0.0.1:5588. For another folder, run `$env:LOSKI_DIR = 'D:\Loski'` first. It stops without touching anything if Loski is on the computer already, or if something else is in that folder.
 
-Then carry on with the [first start](#first-start). `.\loski` also does `stop`, `restart`, `update`, `logs`, `status`, `backup` and `restore` (see the README).
+Or get the files yourself: clone the repo, or on GitHub click **Code → Download ZIP** and unzip it, then run `.\loski start` in that folder.
+
+Then carry on with the [first start](#first-start). In Loski's folder, `.\loski` also does `stop`, `restart`, `update`, `logs`, `status`, `backup` and `restore` (see the README).
 
 ## macOS
 
 1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/).
-2. Clone the repo (or download the ZIP), and make the launcher runnable once:
+2. In Terminal:
 
    ```bash
-   chmod +x loski.sh
+   curl -fsSL https://raw.githubusercontent.com/LucaBarbaLata/Loski/main/scripts/install.sh | sh
    ```
 
-3. Start it:
+   It puts Loski in `~/loski`, opens Docker Desktop if it isn't running, and then the setup page. For another folder, end it with `| LOSKI_DIR=~/music/loski sh`.
 
-   ```bash
-   ./loski.sh start
-   ```
-
-   It opens Docker Desktop if it isn't running, then the setup page.
+Or clone the repo (or download the ZIP), then run `chmod +x loski.sh` once and `./loski.sh start`.
 
 ## Linux
 
 1. Install Docker Engine with the Compose plugin, and add yourself to the `docker` group (`sudo usermod -aG docker $USER`, then log out and in). `loski.sh` tells you if either is missing.
-2. Clone the repo, `chmod +x loski.sh`, and:
+2. Run:
 
    ```bash
-   ./loski.sh start
+   curl -fsSL https://raw.githubusercontent.com/LucaBarbaLata/Loski/main/scripts/install.sh | sh
    ```
+
+   It puts Loski in `~/loski` and starts it. For another folder, end it with `| LOSKI_DIR=/srv/loski sh`.
+
+Or clone the repo, then `chmod +x loski.sh` once and `./loski.sh start`.
 
 `loski.sh` has Loski run as you, so `data/` belongs to you and backups need no `sudo`. On a computer without a screen it prints the setup page's address and the claim code instead of opening a browser.
 
@@ -76,7 +77,7 @@ Nothing needs a browser on the server: the keys go in `.env`, and the Spotify lo
    curl -fsSL https://raw.githubusercontent.com/LucaBarbaLata/Loski/main/.env.example -o .env
    ```
 
-   (Or clone the repo, which also gets you `loski.sh`.)
+   (Or use the one command from [Linux](#linux), which also gets you `loski.sh`, and then put the keys in its `.env`.)
 3. Put your [keys](#your-keys) in `.env`: `DISCORD_TOKEN`, `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET`. Add `OWNER_ID` (your Discord user ID) to skip claiming.
 4. Start it:
 
@@ -155,7 +156,7 @@ For your own changes:
   ./target/release/loski
   ```
 
-  It reads `.env` from the folder you run it in and keeps its data in `./data`. Talking back (voice commands) needs [Piper](https://github.com/rhasspy/piper/releases/tag/2023.11.14-2): unpack it and set `PIPER` to its `piper` program.
+  It reads `.env` from the folder you run it in and keeps its data in `./data`. Loski's own voices for talking back run on Linux only.
 
 ## First start
 
@@ -175,16 +176,17 @@ The same wherever Loski runs.
 
 ## Talking back with your graphics card
 
-The most natural voice for talking back (voice commands, beta) is [Chatterbox](https://github.com/resemble-ai/chatterbox), by Resemble AI. It runs on an NVIDIA graphics card, in a container of its own next to Loski that only Loski can reach. Without one, `/voice` offers simpler voices through Piper instead.
+The most natural voice for talking back (voice commands, beta) is [Chatterbox](https://github.com/resemble-ai/chatterbox), by Resemble AI. It runs on an NVIDIA graphics card, in a container of its own next to Loski that only Loski can reach. Without one, `/voice` offers voices that run on the processor instead.
 
-- **What it needs:** an NVIDIA graphics card with about 5 GB of free memory (an RTX 30 series or newer is quick), Docker that can use it (on Windows, Docker Desktop with WSL 2 and a current NVIDIA driver; on Linux, the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)), and about 17 GB of disk: 13 GB for its image and 3 GB for its model.
+- **What it needs:** an NVIDIA graphics card with about 4 GB of free memory (an RTX 30 series or newer is quick), Docker that can use it (on Windows, Docker Desktop with WSL 2 and a current NVIDIA driver; on Linux, the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)), and about 17 GB of disk: 13 GB for its image and 3 GB for its model.
 - **Turning it on:**
   1. Add `COMPOSE_PROFILES=gpu-voice` to `.env`.
   2. `.\loski build` (or `./loski.sh build`). The first time takes a while: it downloads PyTorch for the graphics card.
-  3. The first start also downloads the model (3 GB). After that it takes a minute or two to load each time; `docker logs loski-voice` says when it's ready.
+  3. The first start also downloads the model (3 GB); `docker logs loski-voice` says when it's ready.
   4. In `/voice`, pick **Talking back: Chatterbox**.
 - **Turning it off:** take the line out of `.env`, then `docker rm -f loski-voice`.
-- **Good to know:** the usual replies are made ahead as it starts, so they come at once; ones with a song's name take a second or two. Chatterbox puts an inaudible watermark in what it says, which marks it as made by a machine.
+- **Your graphics card stays free.** The voice only loads when someone Loski listens to is in its call, in about half a minute, and gives all its memory back two minutes after the last one leaves. When nobody has talked to Loski for five minutes it also leaves the card, for your games, and is back in a few seconds; meanwhile it keeps about 3 GB of ordinary memory.
+- **Good to know:** the usual replies are made ahead once and kept, so they come at once, even while the voice loads; ones with a song's name take two or three seconds, and one that would come too late is only written in the chat. Chatterbox puts an inaudible watermark in what it says, which marks it as made by a machine.
 
 ## Updating
 
@@ -195,7 +197,9 @@ The most natural voice for talking back (voice commands, beta) is [Chatterbox](h
 | Just Docker | `docker pull ghcr.io/lucabarbalata/loski:latest`, then remove the container and run it again |
 | A NAS or Portainer | Pull the image again and redeploy the stack |
 
-Loski DMs you when a new release is out, with what changed.
+Loski DMs you when a new release is out, with what changed. With the launchers, `update` also brings Loski's own files up to date, both in a clone and in a folder the one-command install made (there it replaces them, so clone the repo for changes of your own). The update downloads while the music plays and restarts Loski once nobody's in its call; `update now` doesn't wait.
+
+If a new version misbehaves, `.\loski rollback` (or `./loski.sh rollback`) goes back to the one before, and running it again undoes that. `rollback 3.0.0` goes to that release instead. An older version may forget settings it doesn't know if you change settings while on it.
 
 ## Backups and moving
 
@@ -220,11 +224,21 @@ Both ports only listen on `127.0.0.1`, and they're only used while setting up an
 
 ## When something's off
 
-- **"Ports are not available" on Windows.** Hyper-V has reserved Loski's ports. Run `net stop winnat; net start winnat` in PowerShell as administrator (or restart Windows), then start Loski again. `loski start` says when this is why.
-- **"Unknown interaction", or buttons answered twice.** Loski is running twice with the same bot token, on two computers say. Stop one.
-- **"Logs won't be saved… Permission denied" on Linux.** An older Loski couldn't use a `data` folder Docker created. Update, or give the folder to Loski's user once: `sudo chown -R 10001:10001 data`.
-- **The Spotify login page doesn't load.** That's expected when Loski runs on another computer: copy the page's address and send it to Loski in its DM.
-- **Anything else.** `/status` shows what's healthy, `loski selftest` (or `docker exec loski loski selftest`) checks Spotify from inside Loski, and the logs are in `data/logs`.
+[FAQ.md](FAQ.md) has the common problems and their fixes: Docker that isn't running, "Ports are not available", logging in, commands that don't show up, no sound, and voice commands. One of them needs a longer answer:
+
+### The music speeds up and slows down
+
+Loski sends music by the computer's clock. When that clock runs a few percent fast or slow, Discord stretches the music to fit. `/status` says so, and Loski DMs you after about ten minutes of it.
+
+On Windows, Docker runs inside WSL, which keeps its clock the same as Windows'. If you also have a Linux distribution like Ubuntu in WSL, that one may set the same clock from the internet. When Windows' time is a little off, the two pull the clock back and forth and it never runs at the right speed. To leave it to one of them, turn off the distribution's own:
+
+```powershell
+wsl -d Ubuntu -u root systemctl disable --now systemd-timesyncd
+```
+
+(`chrony` instead of `systemd-timesyncd` on Ubuntu 25.10 and newer.) It's right again within a minute or two, with nothing to restart. `wsl -d Ubuntu -u root systemctl enable --now systemd-timesyncd` undoes it. Setting Windows' own time helps too: **Settings → Time & language → Date & time → Sync now**.
+
+Elsewhere, restart the computer, or the virtual machine Docker runs in.
 
 ## Uninstalling
 

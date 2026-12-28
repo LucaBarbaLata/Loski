@@ -5,14 +5,20 @@
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::mpsc as std_mpsc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc as std_mpsc,
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt, sync::oneshot};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext,
+    WhisperVadContextParams,
+};
 
 /// A speech model to pick from in /voice: one of whisper.cpp's English ones.
 pub struct Model {
@@ -46,7 +52,26 @@ pub static MODELS: [Model; 2] = [
     },
 ];
 
-/// The model picked in /voice (by its key), or the usual one.
+/// A model whose try took longer than this keeps people waiting.
+const SLOW_TRY: Duration = Duration::from_millis(800);
+/// The quick model at this speed means the usual one, which takes about
+/// twice as long, is quick enough too.
+const FAST_TRY: Duration = Duration::from_millis(300);
+
+/// The model that suits a computer where trying `model` took `tried`: the
+/// surest one that doesn't keep people waiting.
+pub fn suited(model: &'static Model, tried: Duration) -> &'static Model {
+    let [accurate, quick] = &MODELS;
+    if model.key == accurate.key && tried > SLOW_TRY {
+        quick
+    } else if model.key == quick.key && tried < FAST_TRY {
+        accurate
+    } else {
+        model
+    }
+}
+
+/// The model with this key, or the usual one.
 pub fn model(key: Option<&str>) -> &'static Model {
     MODELS
         .iter()
@@ -125,9 +150,18 @@ pub struct Heard {
     pub confidence: f32,
 }
 
+/// One bit of speech, for the model.
+pub struct Bit {
+    pub samples: Vec<f32>,
+    /// Words it might not expect (see `prompt`).
+    pub prompt: String,
+    /// With more room than it needs: slower, and it gets some short
+    /// commands it otherwise loses after a letter or two (see `cut_short`).
+    pub wide: bool,
+}
+
 struct Job {
-    samples: Vec<f32>,
-    prompt: String,
+    bit: Bit,
     reply: oneshot::Sender<Result<Heard>>,
 }
 
@@ -140,7 +174,8 @@ impl Recognizer {
     /// Loads the model (a second or two) and starts its thread. It's tried
     /// on a moment of silence first, twice, since the first go is the
     /// slowest; how long the second took is about the least a command takes
-    /// on this computer.
+    /// on this computer. When that's slow, it may just be busy right now, so
+    /// it gets another go.
     pub fn start(model: &Path) -> Result<(Self, Duration)> {
         // whisper.cpp writes a lot to stderr; this keeps it quiet.
         whisper_rs::install_logging_hooks();
@@ -149,162 +184,283 @@ impl Recognizer {
         let mut state = context
             .create_state()
             .context("couldn't load the speech model")?;
-        let quiet = vec![0.0; RATE];
-        transcribe(&mut state, &quiet, "")?;
-        let tried = transcribe(&mut state, &quiet, "")?.took;
+        let quiet = Bit {
+            samples: vec![0.0; RATE],
+            prompt: String::new(),
+            wide: false,
+        };
+        transcribe(&mut state, &quiet, threads())?;
+        let mut tried = transcribe(&mut state, &quiet, threads())?.took;
+        if tried > SLOW_TRY {
+            tried = tried.min(transcribe(&mut state, &quiet, threads())?.took);
+        }
         let (jobs, queue) = std_mpsc::sync_channel::<Job>(3);
         std::thread::Builder::new()
             .name("speech".into())
             .spawn(move || {
                 for job in queue {
-                    let heard = transcribe(&mut state, &job.samples, &job.prompt);
+                    let heard = transcribe(&mut state, &job.bit, threads());
                     let _ = job.reply.send(heard);
                 }
             })?;
         Ok((Self { jobs }, tried))
     }
 
-    /// The text for `samples` (mono, 16 kHz). None when a few are queued
+    /// The text for `bit` (mono, 16 kHz). None when a few are queued
     /// already (people talking over each other): by then it'd be too late
     /// to act on.
-    pub async fn hear(&self, samples: Vec<f32>, prompt: String) -> Option<Result<Heard>> {
+    pub async fn hear(&self, bit: Bit) -> Option<Result<Heard>> {
         let (reply, answer) = oneshot::channel();
-        self.jobs
-            .try_send(Job {
-                samples,
-                prompt,
-                reply,
-            })
-            .ok()?;
+        self.jobs.try_send(Job { bit, reply }).ok()?;
         answer.await.ok()
+    }
+}
+
+/// Runs everything voice commands need on a moment of silence, for `loski
+/// selftest`: how long the model takes.
+pub fn try_out(model: &Path) -> Result<Duration> {
+    if !cpu_supported() {
+        bail!("this processor can't run it");
+    }
+    Detector::new()?.speech(&[0.0; LOOK_BACK]);
+    Ok(Recognizer::start(model)?.1)
+}
+
+/// Hands memory the model left behind back to the system: the allocator
+/// would keep it for later otherwise.
+pub fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it only looks through the allocator's own free lists.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
 /// The most the model may write for one bit of speech.
 const MAX_TOKENS: i32 = 32;
 /// Samples in one 20 ms frame, as the call hands them over.
-#[cfg(test)]
-const FRAME: usize = RATE / 50;
-/// A frame this loud or louder can be someone speaking.
-const LOUD: f64 = 350.0;
-/// How far over what's around them speech has to rise. On the bench, with
-/// music 10 dB under the voice, 47 of 50 commands came through (none did
-/// with a fixed level), and 41 with it only 5 dB under.
-const OVER_BACKGROUND_DB: f64 = 4.0;
-/// How slowly the background level may rise.
-const BACKGROUND_RISE_DB_PER_SEC: f64 = 2.0;
+pub const FRAME: usize = RATE / 50;
+/// Samples Silero looks at in one go.
+const WINDOW: usize = 512;
+/// How far back it looks each time: it needs a run-up to be sure.
+const LOOK_BACK: usize = 16 * WINDOW;
+/// Frames between looks. A look takes about 4 ms.
+const LOOK_EVERY: u32 = 5;
+/// The same in a pause, to notice at once that they go on ("Loski… skip").
+const LOOK_EVERY_PAUSED: u32 = 2;
+/// How sure it has to be that someone's speaking, and that they still are.
+const SPEECH: f32 = 0.5;
+const STILL_SPEECH: f32 = 0.35;
+/// Quieter than this isn't someone at their microphone.
+const FAINT: f64 = 100.0;
 /// Frames a level is averaged over.
 const SMOOTH_FRAMES: usize = 3;
-/// Quiet this long (in frames) ends a bit of speech.
-const END_QUIET: u32 = 30;
+/// Quiet this long (in frames) ends a bit of speech. On the bench, the
+/// pause after "Loski" goes up to 26.
+const END_QUIET: u32 = 32;
+/// So does this long without anything near as loud as they were: what's
+/// left is someone else in the room, or a song with someone singing.
+const END_SOFT: u32 = 40;
+/// How far under their loudest still counts as them, in dB.
+const THEIRS_DB: f64 = 10.0;
 /// Less speech than this (in frames) is a cough, not a command.
 const MIN_VOICED: u32 = 12;
 /// Longer than this is talk, not a command.
-const MAX_SAMPLES: usize = 7 * RATE;
-/// Frames kept from just before speech starts, for a soft first sound.
-const BEFORE_FRAMES: usize = 10;
+const MAX_FRAMES: usize = 7 * 50;
+/// Frames kept from just before speech starts, for a soft first sound, and
+/// from after it ends.
+const BEFORE_FRAMES: usize = 15;
+const AFTER_FRAMES: usize = 15;
+
+/// Tells speech from anything else (music, a fan, typing): Silero's voice
+/// detector, which whisper.cpp runs too. It's part of the program, at under
+/// a megabyte.
+pub struct Detector(WhisperVadContext);
+
+static SILERO: &[u8] = include_bytes!("../assets/silero/silero-vad-v6.2.0.bin");
+
+impl Detector {
+    pub fn new() -> Result<Self> {
+        whisper_rs::install_logging_hooks();
+        // whisper.cpp only reads it from a file: one each, for the tests that
+        // load it side by side.
+        static LOADED: AtomicU32 = AtomicU32::new(0);
+        let file = std::env::temp_dir().join(format!(
+            "loski-silero-{}-{}.bin",
+            std::process::id(),
+            LOADED.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&file, SILERO).context("couldn't write Silero out")?;
+        let mut params = WhisperVadContextParams::new();
+        params.set_n_threads(1);
+        let context = WhisperVadContext::new(&file.to_string_lossy(), params);
+        let _ = std::fs::remove_file(&file);
+        Ok(Self(context.context("couldn't load Silero")?))
+    }
+
+    /// How much the end of `samples` (about the last tenth of a second)
+    /// sounds like someone speaking, from 0 to 1.
+    pub fn speech(&mut self, samples: &[f32]) -> f32 {
+        // Whole windows, up to the newest sample.
+        let samples = &samples[samples.len() % WINDOW..];
+        if samples.is_empty() || self.0.detect_speech(samples).is_err() {
+            return 0.0;
+        }
+        let sure = self.0.probabilities();
+        sure[sure.len().saturating_sub(3)..]
+            .iter()
+            .copied()
+            .fold(0.0, f32::max)
+    }
+}
 
 /// Cuts one person's voice, a frame at a time, into bits of speech short
-/// enough to be commands. Speech is told apart from what's around them
-/// (music from their speakers, someone across the room) by how far it rises
-/// over it, so a command still ends when they stop, even with the music on.
+/// enough to be commands. Silero says what's speech, so music from their
+/// speakers isn't; and someone else talking near their microphone is told
+/// apart by being quieter than they are.
 #[derive(Default)]
 pub struct Segmenter {
+    /// The last moments as they came, for Silero.
+    context: Vec<f32>,
+    /// Frames since it last looked.
+    fresh: u32,
+    /// What it said then.
+    speaking: bool,
     /// The last few frames' levels.
     recent: VecDeque<f64>,
-    /// How loud it is around them; 0 after a stretch of silence.
-    background: f64,
-    audio: Vec<i16>,
+    /// The speech so far, and how loud each frame of it is.
+    audio: VecDeque<i16>,
+    levels: VecDeque<f64>,
     /// The moment before speech starts, kept so a soft first sound comes along.
     before: Vec<i16>,
-    /// Frames of quiet since they last spoke.
+    /// The loudest they've been.
+    loudest: f64,
+    /// Frames since they last spoke.
     quiet: u32,
-    /// Frames of speech in `audio`.
+    /// Frames since anyone spoke about as loud as they do.
+    soft: u32,
+    /// Frames of speech in all.
     voiced: u32,
-    /// Talking for longer than a command: ignored until they pause.
-    too_long: bool,
+    /// It went on for longer than a command, so the start is gone.
+    long: bool,
 }
 
 impl Segmenter {
-    /// Whether a frame at `level` is them speaking.
-    fn is_speech(&mut self, level: f64) -> bool {
-        // Averaged over a few frames, so a drum hit isn't a word.
-        self.recent.push_back(level);
+    /// A frame of their voice. `speech` says how much the end of what it's
+    /// given sounds like speech (see `Detector::speech`).
+    pub fn hear(&mut self, pcm: &[i16], mut speech: impl FnMut(&[f32]) -> f32) {
+        // Averaged over a few frames, so a drum hit doesn't count for much.
+        self.recent.push_back(rms(pcm));
         if self.recent.len() > SMOOTH_FRAMES {
             self.recent.pop_front();
         }
         let level = self.recent.iter().sum::<f64>() / self.recent.len() as f64;
-        let over = 10f64.powf(OVER_BACKGROUND_DB / 20.0);
-        // The background drops at once to anything quieter and rises slowly,
-        // so someone talking doesn't turn into background.
-        let rise = 10f64.powf(BACKGROUND_RISE_DB_PER_SEC / 20.0 / 50.0);
-        // It starts from whatever's heard first: with music on, that's the
-        // music.
-        self.background = if self.background == 0.0 || level < self.background {
-            level
-        } else {
-            self.background * rise
-        };
-        level >= LOUD && level >= self.background * over
-    }
 
-    /// A frame of their voice.
-    pub fn hear(&mut self, pcm: &[i16]) {
-        let loud = self.is_speech(rms(pcm));
-        if loud {
+        self.context
+            .extend(pcm.iter().map(|&s| f32::from(s) / 32768.0));
+        if self.context.len() > LOOK_BACK {
+            self.context.drain(..self.context.len() - LOOK_BACK);
+        }
+        self.fresh += 1;
+        let paused = !self.speaking && !self.audio.is_empty();
+        if self.fresh
+            >= if paused {
+                LOOK_EVERY_PAUSED
+            } else {
+                LOOK_EVERY
+            }
+        {
+            self.fresh = 0;
+            let enough = if self.speaking { STILL_SPEECH } else { SPEECH };
+            self.speaking = speech(&self.context) >= enough;
+        }
+
+        let voice = self.speaking && level >= FAINT;
+        if voice {
             self.quiet = 0;
+            self.voiced += 1;
+            self.loudest = self.loudest.max(level);
         } else {
             self.quiet = self.quiet.saturating_add(1);
         }
-        if self.too_long {
-            return;
-        }
-        if loud {
-            self.voiced += 1;
-        }
-        if loud && self.audio.is_empty() {
-            self.audio.append(&mut self.before);
-        }
-        if loud || !self.audio.is_empty() {
-            self.audio.extend_from_slice(pcm);
+        if voice && level >= under(self.loudest, THEIRS_DB) {
+            self.soft = 0;
         } else {
+            self.soft = self.soft.saturating_add(1);
+        }
+        if !voice && self.audio.is_empty() {
             self.before.extend_from_slice(pcm);
-            let keep = BEFORE_FRAMES * pcm.len();
+            let keep = BEFORE_FRAMES * FRAME;
             if self.before.len() > keep {
                 self.before.drain(..self.before.len() - keep);
             }
+            return;
         }
-        if self.audio.len() > MAX_SAMPLES {
-            self.forget();
-            self.too_long = true;
+        if self.audio.is_empty() {
+            self.levels
+                .extend(std::iter::repeat_n(0.0, self.before.len() / FRAME));
+            self.audio.extend(self.before.drain(..));
+        }
+        self.audio.extend(pcm);
+        self.levels.push_back(level);
+        // Only the end of a long stretch is kept: a command may still come
+        // at the end of someone else's talk.
+        while self.levels.len() > MAX_FRAMES {
+            self.levels.pop_front();
+            self.audio.drain(..FRAME.min(self.audio.len()));
+            self.long = true;
         }
     }
 
     /// A frame where they sent nothing.
     pub fn silence(&mut self) {
         self.quiet = self.quiet.saturating_add(1);
-        self.before.clear();
+        self.soft = self.soft.saturating_add(1);
+        self.context.clear();
+        self.fresh = 0;
+        self.speaking = false;
         self.recent.clear();
-        self.background = 0.0;
+        self.before.clear();
     }
 
-    /// The speech that just ended, if any (and long enough to be a command).
+    /// The speech that just ended, if any (and it can be a command).
     pub fn finished(&mut self) -> Option<Vec<i16>> {
-        if self.quiet < END_QUIET || (self.audio.is_empty() && !self.too_long) {
+        if self.audio.is_empty() || (self.quiet < END_QUIET && self.soft < END_SOFT) {
             return None;
         }
-        let enough = self.voiced >= MIN_VOICED && !self.too_long;
-        let audio = std::mem::take(&mut self.audio);
+        // From where they start to where they stop: around it may be
+        // someone else, further from the microphone.
+        let theirs = under(self.loudest, THEIRS_DB);
+        let first = self.levels.iter().position(|&l| l >= theirs)?;
+        let last = self.levels.iter().rposition(|&l| l >= theirs)?;
+        let from = first.saturating_sub(BEFORE_FRAMES);
+        let to = (last + 1 + AFTER_FRAMES).min(self.levels.len());
+        let command = self.voiced >= MIN_VOICED && !(self.long && from == 0);
+        let audio = command.then(|| {
+            self.audio
+                .iter()
+                .copied()
+                .skip(from * FRAME)
+                .take((to - from) * FRAME)
+                .collect()
+        });
         self.forget();
-        enough.then_some(audio)
+        audio
     }
 
     /// Drops whatever was half-heard.
     pub fn forget(&mut self) {
-        self.audio = Vec::new();
+        self.audio = VecDeque::new();
+        self.levels.clear();
+        self.loudest = 0.0;
         self.voiced = 0;
-        self.too_long = false;
+        self.long = false;
     }
+}
+
+/// `level`, `db` lower.
+fn under(level: f64, db: f64) -> f64 {
+    level / 10f64.powf(db / 20.0)
 }
 
 fn rms(pcm: &[i16]) -> f64 {
@@ -315,12 +471,14 @@ fn rms(pcm: &[i16]) -> f64 {
     (sum / pcm.len() as f64).sqrt()
 }
 
-fn transcribe(
-    state: &mut whisper_rs::WhisperState,
-    samples: &[f32],
-    prompt: &str,
-) -> Result<Heard> {
+/// Threads for the model: more than four don't make it quicker.
+fn threads() -> i32 {
+    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)) as i32
+}
+
+fn transcribe(state: &mut whisper_rs::WhisperState, bit: &Bit, threads: i32) -> Result<Heard> {
     let started = Instant::now();
+    let samples = &bit.samples[..];
     // The model wants a second at least; short commands get some silence.
     let mut padded;
     let samples = if samples.len() < RATE {
@@ -332,9 +490,7 @@ fn transcribe(
     };
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_language(Some("en"));
-    params.set_n_threads(
-        std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)) as i32,
-    );
+    params.set_n_threads(threads);
     params.set_no_context(true);
     params.set_single_segment(true);
     params.set_no_timestamps(true);
@@ -349,9 +505,14 @@ fn transcribe(
     // A command is a handful of words. This stops the model going round in
     // circles ("Loski, pause. Loski, pause…"), which once took 15 seconds.
     params.set_max_tokens(MAX_TOKENS);
-    params.set_audio_ctx(audio_ctx(samples.len() as f32 / RATE as f32));
+    let context = audio_ctx(samples.len() as f32 / RATE as f32);
+    params.set_audio_ctx(if bit.wide {
+        context.max(WIDE_CTX)
+    } else {
+        context
+    });
     // Names and command words it might not expect.
-    params.set_initial_prompt(prompt);
+    params.set_initial_prompt(&bit.prompt);
     state
         .full(params, samples)
         .context("the speech model failed")?;
@@ -395,6 +556,23 @@ fn audio_ctx(seconds: f32) -> i32 {
     ((seconds * 50.0) as i32 + 256).clamp(384, 1500)
 }
 
+/// The window for a second listen.
+const WIDE_CTX: i32 = 768;
+
+/// Whether the model stopped after a piece of the bot's name ("L", "Los"),
+/// which it does with some short commands over music: worth another listen,
+/// with more room.
+pub fn cut_short(text: &str, names: &[String]) -> bool {
+    let words = words_of(text);
+    let [word] = words.as_slice() else {
+        return false;
+    };
+    names.iter().any(|name| {
+        let name = name.to_lowercase();
+        word.chars().next() == name.chars().next() && word.chars().count() < name.chars().count()
+    })
+}
+
 /// Hints for the model: the bot's names, the words it listens for, and the
 /// artists you play, so they're spelled the way you'd search for them.
 pub fn prompt(names: &[String], artists: &[String]) -> String {
@@ -424,6 +602,8 @@ pub enum Spoken {
     Volume(u8),
     Shuffle,
     Like,
+    /// No like after all.
+    Unlike,
     Play(String),
     /// What's playing, said out loud.
     WhatsPlaying,
@@ -437,6 +617,10 @@ pub enum Spoken {
     Playlist(String),
     /// A radio from what's playing.
     Radio,
+    /// Songs like this one, or like this artist's.
+    SomethingLike(String),
+    /// A question about the music.
+    Ask(Question),
     Repeat(RepeatWhat),
     /// Forward this many seconds, or back when below 0.
     Seek(i32),
@@ -452,7 +636,11 @@ impl Spoken {
     pub fn names_something(&self) -> bool {
         matches!(
             self,
-            Spoken::Play(_) | Spoken::PlayNext(_) | Spoken::Add(_) | Spoken::Playlist(_)
+            Spoken::Play(_)
+                | Spoken::PlayNext(_)
+                | Spoken::Add(_)
+                | Spoken::Playlist(_)
+                | Spoken::SomethingLike(_)
         )
     }
 }
@@ -462,6 +650,28 @@ impl Spoken {
 pub enum RepeatWhat {
     Off,
     Song,
+    Queue,
+}
+
+/// What a question about the music is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Question {
+    /// Who sings the song.
+    Artist,
+    Album,
+    /// When it came out.
+    Year,
+    /// How long it is, and how much is left.
+    Length,
+    /// What plays after it.
+    Next,
+    /// What played before it.
+    Before,
+    /// Who asked for it.
+    AskedBy,
+    /// How often you've heard it.
+    Plays,
+    /// How much is in the queue.
     Queue,
 }
 
@@ -567,9 +777,18 @@ fn command_in(words: &[String]) -> Option<Spoken> {
     if let ["can" | "could" | "would" | "will", "you", ..] = rest.as_slice() {
         rest.drain(..2);
     }
+    // A question that isn't about the music isn't a command either, whatever
+    // words are in it ("what should we do next week").
+    let asking = matches!(
+        rest.as_slice(),
+        [
+            "who" | "whos" | "what" | "whats" | "which" | "when" | "where" | "wheres",
+            ..
+        ]
+    ) || matches!(rest.as_slice(), ["how", next, ..] if *next != "about");
     pattern(&rest)
         .or_else(|| phrase(&rest))
-        .or_else(|| keyword(&rest))
+        .or_else(|| (!asking).then(|| keyword(&rest)).flatten())
 }
 
 /// Below this, a bare "Loski" or words that aren't a command are let go. On
@@ -613,7 +832,10 @@ fn phrase(rest: &[&str]) -> Option<Spoken> {
         | "turn down the volume" => Spoken::Quieter,
         "shuffle" | "shuffle the queue" => Spoken::Shuffle,
         "like" | "like it" | "like this" | "like this song" | "i like this"
-        | "i like this song" | "love this" | "i love this" | "i love this song" => Spoken::Like,
+        | "i like this song" | "love this" | "i love this" | "i love this song" | "heart"
+        | "heart this" => Spoken::Like,
+        "unlike" | "unlike it" | "unlike this" | "unlike this song" | "take back my like"
+        | "take my like back" | "take the like back" | "remove my like" => Spoken::Unlike,
         _ => match rest {
             ["volume" | "set", .., amount] => Spoken::Volume(number(amount)?),
             ["play", song @ ..] if !song.is_empty() => Spoken::Play(song.join(" ")),
@@ -672,10 +894,13 @@ fn pattern(rest: &[&str]) -> Option<Spoken> {
     if fixed.is_some() {
         return fixed;
     }
+    if let Some(asked) = question(rest).or_else(|| similar(rest)) {
+        return Some(asked);
+    }
     match rest {
-        // "Liked" is often heard as "like" or "likes".
+        // "Liked" is often heard as "like", "life" or "light".
         ["play", "my", word, "songs" | "song" | "music"] | ["play", "my", word]
-            if word.starts_with("like") || word.starts_with("favo") =>
+            if word.starts_with("li") || word.starts_with("favo") =>
         {
             return Some(Spoken::Liked);
         }
@@ -750,6 +975,128 @@ fn pattern(rest: &[&str]) -> Option<Spoken> {
         }
     }
     None
+}
+
+/// A question about the music. There are many ways to ask one ("who sings
+/// this", "what band is this"), so it goes by how it starts and the words
+/// that say what it's about.
+fn question(rest: &[&str]) -> Option<Spoken> {
+    // Longer than this is a chat, not a question.
+    if rest.len() > 9 {
+        return None;
+    }
+    let has = |words: &[&str]| rest.iter().any(|w| words.contains(w));
+    let song = has(&[
+        "song", "songs", "track", "tracks", "tune", "this", "that", "it", "one",
+    ]);
+    let about = match *rest.first()? {
+        "who" | "whos" | "whose" => {
+            if has(&[
+                "added",
+                "queued",
+                "picked",
+                "chose",
+                "requested",
+                "asked",
+                "put",
+            ]) {
+                Question::AskedBy
+            } else if has(&[
+                "sings", "sing", "sang", "singing", "singer", "artist", "band", "by", "made",
+                "makes", "playing", "performs",
+            ]) {
+                Question::Artist
+            } else {
+                return None;
+            }
+        }
+        "what" | "whats" | "which" => {
+            if has(&["album", "record"]) {
+                Question::Album
+            } else if has(&["artist", "band", "singer"]) {
+                Question::Artist
+            } else if has(&["year", "ear"]) {
+                Question::Year
+            } else if has(&["next"])
+                && (rest.len() < 3 || has(&["is", "up", "comes", "coming", "plays"]) || song)
+                || has(&["coming"]) && has(&["up"])
+            {
+                Question::Next
+            } else if has(&["was", "last", "previous"])
+                && has(&["song", "track", "playing", "that", "before"])
+            {
+                Question::Before
+            } else if has(&["name", "called", "title"]) && song
+                || has(&["playing"]) && !has(&["game", "we", "they"])
+                || has(&["song", "track", "tune"]) && has(&["this", "that"])
+            {
+                return Some(Spoken::WhatsPlaying);
+            } else {
+                return None;
+            }
+        }
+        "when" if song && has(&["out", "released", "release", "made", "from"]) => Question::Year,
+        "how" => match rest.get(1) {
+            Some(&"old") if song => Question::Year,
+            Some(&("long" | "much")) if has(&["queue", "cue"]) => Question::Queue,
+            Some(&("long" | "much")) if song || has(&["left"]) => Question::Length,
+            Some(&"many") if has(&["times"]) => Question::Plays,
+            Some(&"many") if has(&["songs", "tracks"]) => Question::Queue,
+            Some(&"often") => Question::Plays,
+            _ => return None,
+        },
+        "have" | "did" if has(&["before"]) && has(&["heard", "hear", "played", "play"]) => {
+            Question::Plays
+        }
+        _ => return None,
+    };
+    Some(Spoken::Ask(about))
+}
+
+/// "Something like Numb", "songs similar to Numb", "a radio from Numb",
+/// "Numb radio": songs like that one. About this very song, it's the radio
+/// from what's playing.
+fn similar(rest: &[&str]) -> Option<Spoken> {
+    /// What may come before what's asked for.
+    const LEAD: [&str; 10] = [
+        "play", "plays", "start", "put", "on", "me", "us", "a", "the", "some",
+    ];
+    const SONGS: [&str; 7] = [
+        "something",
+        "anything",
+        "stuff",
+        "songs",
+        "music",
+        "tracks",
+        "more",
+    ];
+    let lead = rest.iter().take_while(|w| LEAD.contains(w)).count();
+    let what = match &rest[lead..] {
+        [songs @ .., "like"] | [songs @ .., "similar"]
+            if !songs.is_empty() && songs.iter().all(|w| SONGS.contains(w)) =>
+        {
+            &["this"][..]
+        }
+        ["radio", "from" | "for" | "of" | "with" | "like", what @ ..]
+        | ["radio", "based", "on", what @ ..] => what,
+        // "Play Numb radio", but not "play on the radio".
+        [what @ .., "radio"] if lead > 0 && !matches!(rest[lead - 1], "the" | "on") => what,
+        asked => {
+            let songs = asked.iter().take_while(|w| SONGS.contains(w)).count();
+            match &asked[songs..] {
+                _ if songs == 0 => return None,
+                ["like", what @ ..] | ["similar", "to", what @ ..] => what,
+                _ => return None,
+            }
+        }
+    };
+    match what {
+        [] => None,
+        ["this" | "that" | "it"] | ["this" | "that", "song" | "one" | "track"] => {
+            Some(Spoken::Radio)
+        }
+        what => Some(Spoken::SomethingLike(what.join(" "))),
+    }
 }
 
 /// A count, said as digits or a word: "30", "thirty", "a".
@@ -1024,6 +1371,135 @@ mod tests {
     }
 
     #[test]
+    fn the_model_suits_the_computer() {
+        let pick = |model: &'static Model, ms: u64| suited(model, Duration::from_millis(ms)).key;
+        let [accurate, quick] = &MODELS;
+        assert_eq!(pick(accurate, 290), "accurate");
+        assert_eq!(pick(accurate, 2_400), "quick");
+        assert_eq!(pick(quick, 1_200), "quick");
+        assert_eq!(pick(quick, 140), "accurate");
+        // Neither sends it back to the other.
+        assert_eq!(pick(quick, 810 / 2), "quick");
+        assert_eq!(pick(accurate, 299 * 2), "accurate");
+    }
+
+    #[test]
+    fn understands_questions() {
+        for (said, about) in [
+            ("who sings this", Question::Artist),
+            ("who's singing?", Question::Artist),
+            ("who is this by", Question::Artist),
+            ("who made this song", Question::Artist),
+            ("what band is this", Question::Artist),
+            ("what's the artist", Question::Artist),
+            ("what album is this from?", Question::Album),
+            ("which album is this on", Question::Album),
+            ("what's the album", Question::Album),
+            ("what year is this from", Question::Year),
+            ("when did this come out", Question::Year),
+            ("when was this song released", Question::Year),
+            ("how old is this song", Question::Year),
+            ("how long is this song", Question::Length),
+            ("how much is left", Question::Length),
+            ("how long is left", Question::Length),
+            ("what's next", Question::Next),
+            ("what's up next?", Question::Next),
+            ("what song is next", Question::Next),
+            ("what's coming up", Question::Next),
+            ("what was that song", Question::Before),
+            ("what was the last song?", Question::Before),
+            ("what was playing before", Question::Before),
+            ("who added this", Question::AskedBy),
+            ("who picked this song", Question::AskedBy),
+            ("who asked for this", Question::AskedBy),
+            ("how many times have I heard this", Question::Plays),
+            ("how often did we play this", Question::Plays),
+            ("have I heard this before", Question::Plays),
+            ("how many songs are in the queue", Question::Queue),
+            ("how long is the queue", Question::Queue),
+        ] {
+            assert_eq!(command(said), Some(Spoken::Ask(about)), "{said}");
+        }
+        for said in [
+            "what's this song called",
+            "what's the name of this song",
+            "what are you playing",
+            "which song is this",
+            "who is this",
+        ] {
+            assert_eq!(command(said), Some(Spoken::WhatsPlaying), "{said}");
+        }
+        // Questions about something else.
+        for said in [
+            "who are you",
+            "what's the weather",
+            "what should I do next week",
+            "what game are we playing",
+            "how are you",
+            "how long have you been here",
+            "when is dinner",
+            "did you eat before",
+        ] {
+            assert_eq!(command(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn understands_songs_like_another() {
+        let like = |what: &str| Some(Spoken::SomethingLike(what.into()));
+        for (said, what) in [
+            ("play something like Numb", like("numb")),
+            (
+                "something like Numb by Linkin Park",
+                like("numb by linkin park"),
+            ),
+            ("play some music like Queen", like("queen")),
+            ("play more songs like Creep", like("creep")),
+            ("play songs similar to Numb", like("numb")),
+            ("start a radio from Numb", like("numb")),
+            ("radio based on Numb", like("numb")),
+            ("play Linkin Park radio", like("linkin park")),
+            ("play something like this", Some(Spoken::Radio)),
+            ("play more songs like this one", Some(Spoken::Radio)),
+            ("play something similar", Some(Spoken::Radio)),
+            ("start this song radio", Some(Spoken::Radio)),
+            // Songs that only sound like it.
+            (
+                "play Something Just Like This",
+                Some(Spoken::Play("something just like this".into())),
+            ),
+            (
+                "play Like a Prayer",
+                Some(Spoken::Play("like a prayer".into())),
+            ),
+            ("play Radio Ga Ga", Some(Spoken::Play("radio ga ga".into()))),
+            (
+                "play On the Radio",
+                Some(Spoken::Play("on the radio".into())),
+            ),
+        ] {
+            assert_eq!(command(said), what, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_like_is_given_and_taken_back() {
+        for said in [
+            "like",
+            "like this",
+            "I love this song",
+            "I like it",
+            "heart",
+        ] {
+            assert_eq!(command(said), Some(Spoken::Like), "{said}");
+        }
+        for said in ["unlike", "unlike this song", "take back my like"] {
+            assert_eq!(command(said), Some(Spoken::Unlike), "{said}");
+        }
+        assert_eq!(command("I don't like this"), None);
+    }
+
+    #[test]
     fn answers_to_other_names() {
         let names = vec!["Loski".to_string(), "DJ".to_string()];
         assert_eq!(understand_any("DJ, skip.", &names), Some(Ok(Spoken::Skip)));
@@ -1034,6 +1510,45 @@ mod tests {
         assert_eq!(understand_any("Skip it.", &names), None);
         let hints = prompt(&names, &["Linkin Park".to_string()]);
         assert!(hints.contains("DJ, skip.") && hints.contains("Songs by Linkin Park."));
+    }
+
+    /// Every phrase in `phrases.txt`, from its text on: what the speech
+    /// model would write down, and what Loski should make of it.
+    #[test]
+    fn phrases() {
+        let mut part = "";
+        let mut wrong = Vec::new();
+        let mut read = 0;
+        for line in include_str!("speech/phrases.txt").lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                part = name;
+                continue;
+            }
+            read += 1;
+            let (said, expected) = match line.split_once('\t') {
+                Some((said, expected)) => (said, Some(expected)),
+                None => (line, None),
+            };
+            assert_eq!(
+                expected.is_some(),
+                matches!(part, "commands" | "heard"),
+                "[{part}] {line}"
+            );
+            let got = understand(said, "Loski").and_then(Result::ok);
+            let right = match (&got, expected) {
+                (Some(got), Some(expected)) => bench::matches(got, expected),
+                (None, None) => true,
+                _ => false,
+            };
+            if !right {
+                wrong.push(format!("{said:?}: {got:?}, not {expected:?}"));
+            }
+        }
+        assert!(read > 120, "only {read} phrases");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
@@ -1062,7 +1577,15 @@ mod tests {
 
     /// The `i`th frame of someone talking: syllables, loud then soft.
     fn talking(i: usize) -> Vec<i16> {
-        tone(if (i / 5) % 2 == 0 { 3000 } else { 500 })
+        tone(if (i / 5).is_multiple_of(2) { 3000 } else { 500 })
+    }
+
+    /// Silero, for tests: it's speech, or it isn't.
+    fn yes(_: &[f32]) -> f32 {
+        1.0
+    }
+    fn no(_: &[f32]) -> f32 {
+        0.0
     }
 
     #[test]
@@ -1070,30 +1593,31 @@ mod tests {
         let mut cutter = Segmenter::default();
         // A second of speech, then a pause: one command.
         for i in 0..50 {
-            cutter.hear(&talking(i));
+            cutter.hear(&talking(i), yes);
             assert!(cutter.finished().is_none());
         }
         let mut heard = None;
-        // The level is averaged over a few frames, so the pause shows a
-        // little late.
-        for _ in 0..END_QUIET as usize + SMOOTH_FRAMES {
-            cutter.hear(&tone(0));
+        // Silero only looks every few frames, so the pause shows a little
+        // late.
+        for _ in 0..END_QUIET + LOOK_EVERY {
+            cutter.hear(&tone(0), no);
             heard = heard.or(cutter.finished());
         }
-        assert!(heard.is_some_and(|audio| audio.len() >= 40 * FRAME));
+        let frames = heard.map(|audio| audio.len() / FRAME).unwrap_or_default();
+        assert!((50..=50 + AFTER_FRAMES).contains(&frames), "{frames}");
         // A cough is too short.
-        for _ in 0..5 {
-            cutter.hear(&tone(3000));
+        for _ in 0..8 {
+            cutter.hear(&tone(3000), yes);
         }
-        for _ in 0..END_QUIET {
+        for _ in 0..END_SOFT {
             cutter.silence();
             assert!(cutter.finished().is_none());
         }
         // Talking on and on isn't a command.
         for i in 0..(8 * 50) {
-            cutter.hear(&talking(i));
+            cutter.hear(&talking(i), yes);
         }
-        for _ in 0..END_QUIET {
+        for _ in 0..END_SOFT {
             cutter.silence();
             assert!(cutter.finished().is_none());
         }
@@ -1106,21 +1630,77 @@ mod tests {
         let mut cutter = Segmenter::default();
         let music = || tone(900);
         for _ in 0..50 {
-            cutter.hear(&music());
+            cutter.hear(&music(), no);
             assert!(cutter.finished().is_none());
         }
         for i in 0..60 {
             let voice = talking(i);
             let mixed: Vec<i16> = voice.iter().zip(music()).map(|(v, m)| v / 2 + m).collect();
-            cutter.hear(&mixed);
+            cutter.hear(&mixed, yes);
             assert!(cutter.finished().is_none());
         }
         let mut heard = None;
-        for _ in 0..END_QUIET as usize + SMOOTH_FRAMES {
-            cutter.hear(&music());
+        for _ in 0..END_QUIET + LOOK_EVERY {
+            cutter.hear(&music(), no);
             heard = heard.or(cutter.finished());
         }
         assert!(heard.is_some(), "the command never ended under the music");
+    }
+
+    #[test]
+    fn hears_a_command_with_someone_else_talking() {
+        // Someone further from the microphone never stops talking, and all
+        // of it is speech to Silero.
+        let mut cutter = Segmenter::default();
+        for _ in 0..(9 * 50) {
+            cutter.hear(&tone(300), yes);
+            assert!(cutter.finished().is_none());
+        }
+        for i in 0..60 {
+            cutter.hear(&talking(i), yes);
+            assert!(cutter.finished().is_none());
+        }
+        let mut heard = None;
+        for _ in 0..END_SOFT + SMOOTH_FRAMES as u32 {
+            cutter.hear(&tone(300), yes);
+            heard = heard.or(cutter.finished());
+        }
+        // Most of what the other one said is left out.
+        let frames = heard.map(|audio| audio.len() / FRAME).unwrap_or_default();
+        assert!(
+            (60..=60 + BEFORE_FRAMES + AFTER_FRAMES).contains(&frames),
+            "{frames}"
+        );
+    }
+
+    #[test]
+    fn silero_loads_and_knows_what_isnt_speech() {
+        let mut silero = Detector::new().unwrap();
+        assert!(silero.speech(&[0.0; LOOK_BACK]) < 0.1);
+        // A chord, held.
+        let chord: Vec<f32> = (0..LOOK_BACK)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                [220.0, 277.2, 329.6]
+                    .iter()
+                    .map(|f| (std::f32::consts::TAU * f * t).sin() * 0.1)
+                    .sum()
+            })
+            .collect();
+        assert!(silero.speech(&chord) < SPEECH);
+        // Too little to go by.
+        assert_eq!(silero.speech(&[]), 0.0);
+    }
+
+    #[test]
+    fn listens_again_after_a_piece_of_the_name() {
+        let names = ["Loski".to_string(), "DJ".to_string()];
+        for piece in ["L", "Los.", "Lask", "D"] {
+            assert!(cut_short(piece, &names), "{piece}");
+        }
+        for whole in ["Loski", "Loski, stop.", "Hello", "", "DJ"] {
+            assert!(!cut_short(whole, &names), "{whole}");
+        }
     }
 
     #[test]

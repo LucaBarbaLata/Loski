@@ -8,12 +8,14 @@ use twilight_model::channel::message::Component;
 
 use chrono::TimeZone;
 
-use super::{Pick, cards, commands, icons::Icons, mixes, panel, settings, sound, stats, status};
+use super::{
+    Pick, cards, commands, icons::Icons, mixes, panel, scenes, settings, sound, stats, status,
+};
 use crate::{
     engine::{Health, QueueView, Repeat, Snapshot, Status},
     spotify::web::{SearchItem, SearchKind, Target},
     stats::Range,
-    store::{HistoryEntry, Mix, MixTrack},
+    store::{Crossfade, HistoryEntry, Mix, MixTrack, Scene, SceneMusic},
     track::TrackInfo,
 };
 
@@ -38,7 +40,7 @@ fn track(n: u8, long: bool) -> Arc<TrackInfo> {
         duration_ms: 213_000,
         cover_url: Some("https://i.scdn.co/image/ab67616d0000b273aaaa".into()),
         cover_thumb_url: Some("https://i.scdn.co/image/ab67616d00004851aaaa".into()),
-        explicit: n % 2 == 0,
+        explicit: n.is_multiple_of(2),
         year: Some(2011),
         from: Some("the playlist **Late night, long drives**".into()),
         requested_by: None,
@@ -100,7 +102,7 @@ fn snapshot(status: Status, following: bool, repeat: Repeat, long: bool) -> Snap
         upcoming_ms: 7_400_000,
         volume: 70,
         repeat,
-        crossfade_secs: 6,
+        crossfade: Crossfade::Auto,
         following,
         connect: false,
         filter: crate::dsp::Filter::BassBoost,
@@ -229,7 +231,7 @@ fn settings_and_my_sound_cards_are_valid() {
                 staying_in: always_on.then_some(channel),
                 leave_after: Duration::from_secs(leave),
                 idle_leave: Duration::from_secs(7_200),
-                crossfade_secs: crossfade,
+                crossfade: Crossfade::from_secs(crossfade),
                 normalise: always_on,
                 bitrate,
                 timezone: "America/Argentina/ComodRivadavia".into(),
@@ -301,6 +303,8 @@ fn history_and_toasts_are_valid() {
             listened_ms: Some(200_000),
             with: Vec::new(),
             requested_by: (n % 4 == 0).then_some(9),
+            without_you: false,
+            guild: None,
         })
         .collect();
     let id = entries[0].track_id().to_string();
@@ -399,7 +403,7 @@ fn command_definitions_are_valid() {
         "Thirty Two Characters Long Name!",
     ] {
         let definitions = commands::definitions(bot);
-        assert_eq!(definitions.len(), 41);
+        assert_eq!(definitions.len(), 39);
         for command in &definitions {
             if let Err(e) = twilight_validate::command::command(command) {
                 panic!("/{} is invalid for {bot}: {e}", command.name);
@@ -428,6 +432,8 @@ fn busy_history() -> Vec<HistoryEntry> {
             listened_ms: Some(180_000 + n as u64 * 1000),
             with: vec![n as u64 % 3 + 1],
             requested_by: None,
+            without_you: false,
+            guild: None,
         })
         .collect()
 }
@@ -448,7 +454,28 @@ fn stats_cards_are_valid() {
             )
         })
         .collect();
-    for range in Range::TABS {
+    let day = |m, d| chrono::NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+    let others = [
+        Range::WholeMonth {
+            year: 2026,
+            month: 9,
+        },
+        Range::WholeMonth {
+            year: 2025,
+            month: 2,
+        },
+        Range::Year(2026),
+        Range::Year(2025),
+        Range::Days {
+            first: day(10, 3),
+            last: day(10, 9),
+        },
+        Range::Days {
+            first: day(1, 1),
+            last: day(10, 21),
+        },
+    ];
+    for range in Range::TABS.into_iter().chain(others) {
         for entries in [&history[..], &[]] {
             let stats = crate::stats::compute(entries, range, now, &genres);
             assert_valid(stats::stats_card(&icons, &stats, None));
@@ -479,8 +506,8 @@ fn stats_cards_are_valid() {
 
     let name = |id: u64| format!("Friend_{id} with a *really* long nickname");
     let all = crate::stats::compute(&history, Range::AllTime, now, &genres);
-    assert_valid(stats::together_card(&icons, &all.together, name));
-    assert_valid(stats::together_card(&icons, &[], name));
+    assert_valid(stats::together_card(&icons, &all.together, all.today, name));
+    assert_valid(stats::together_card(&icons, &[], all.today, name));
 
     let year = crate::stats::compute(&history, Range::Year(2026), now, &genres);
     for pictures in [
@@ -527,6 +554,26 @@ fn mix_list_is_valid_however_many_there_are() {
 }
 
 #[test]
+fn scene_list_is_valid_however_many_there_are() {
+    let icons = Icons::default();
+    for count in [0, 1, 6, scenes::MAX_SCENES] {
+        let scenes: Vec<Scene> = (0..count)
+            .map(|n| Scene {
+                name: format!("{n}{}", "ă".repeat(39)),
+                music: (n % 3 != 1).then(|| SceneMusic {
+                    uri: "liked".into(),
+                    name: format!("the playlist **{}**", "x".repeat(300)),
+                }),
+                shuffle: n % 2 == 0,
+                sound: (n % 2 == 1).then(|| ["bass", "mine"][n / 2 % 2].to_string()),
+                volume: (n % 3 == 1).then_some(60),
+            })
+            .collect();
+        assert_valid(scenes::list_card(&icons, &scenes));
+    }
+}
+
+#[test]
 fn status_card_is_valid_in_every_state() {
     let icons = Icons::default();
     let health = |status| Health {
@@ -556,6 +603,7 @@ fn status_card_is_valid_in_every_state() {
             timezone: "Europe/Bucharest".into(),
             device_name: "Loski".into(),
             newer: Some("2.1.0".into()),
+            clock_off: Some(0.041),
         },
         status::Report {
             spotify: status::Spotify::Reconnecting,
@@ -568,6 +616,7 @@ fn status_card_is_valid_in_every_state() {
             timezone: "UTC".into(),
             device_name: "Loski".into(),
             newer: None,
+            clock_off: None,
         },
         status::Report {
             spotify: status::Spotify::LoggedOut,
@@ -580,6 +629,7 @@ fn status_card_is_valid_in_every_state() {
             timezone: "UTC".into(),
             device_name: "Loski".into(),
             newer: None,
+            clock_off: None,
         },
     ];
     for report in &reports {
@@ -647,6 +697,62 @@ fn requests_card_is_valid() {
 }
 
 #[test]
+fn profile_cards_are_valid() {
+    let icons = Icons::default();
+    let now = chrono_tz::Europe::Bucharest
+        .with_ymd_and_hms(2026, 10, 21, 20, 0, 0)
+        .unwrap();
+    for history in [busy_history(), Vec::new()] {
+        // You (nobody in `with`), and a friend.
+        for person in [99, 1] {
+            let heard = super::badges::listening(
+                history.clone(),
+                person,
+                99,
+                now,
+                &crate::genres::GenreMap::new(),
+            );
+            assert_eq!(super::badges::badges(&heard).len(), 6);
+            for picture in [None, Some("attachment://profile.jpg")] {
+                assert_valid(super::badges::profile_card(
+                    &icons,
+                    "Friend_1 with a *really* long nickname indeed, quite long",
+                    &heard,
+                    picture,
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn leaderboard_cards_are_valid() {
+    let icons = Icons::default();
+    let now = chrono_tz::Europe::Bucharest
+        .with_ymd_and_hms(2026, 10, 21, 20, 0, 0)
+        .unwrap();
+    let mut history = busy_history();
+    for entry in &mut history {
+        entry.with = (1..=14).collect();
+    }
+    // The week so far, a whole one, and one with nothing in it.
+    for (monday, people) in [((10, 19), 15), ((10, 5), 15), ((3, 2), 0)] {
+        let monday = chrono::NaiveDate::from_ymd_opt(2026, monday.0, monday.1).unwrap();
+        let genres = crate::genres::GenreMap::new();
+        let board = super::leaderboard::board(&history, monday, 99, now, &genres);
+        assert_eq!(board.people.len(), people);
+        let names: Vec<String> = (0..10)
+            .map(|n| format!("Friend_{n} with a *really* long nickname"))
+            .collect();
+        for picture in [None, Some("attachment://leaderboard.jpg")] {
+            assert_valid(super::leaderboard::board_card(
+                &icons, &board, &names, picture,
+            ));
+        }
+    }
+}
+
+#[test]
 fn friends_card_is_valid() {
     let icons = Icons::default();
     let mut prefs = crate::store::Prefs::default();
@@ -655,6 +761,7 @@ fn friends_card_is_valid() {
     prefs.dj_role = Some(77);
     prefs.djs_queue_only = true;
     prefs.vote_skip_off = true;
+    prefs.board_in = Some((1, 2));
     assert_valid(super::friends::friends_card(&icons, &prefs));
 }
 
@@ -834,8 +941,12 @@ fn voice_card_is_valid() {
                         heard_here,
                         last_heard: if me { notes.clone() } else { Vec::new() },
                         talk: me.then(|| "lessac".to_string()),
-                        talk_busy: busy,
-                        talk_ok: cpu_ok,
+                        getting_voice: busy.then_some(if me { 93 } else { 0 }),
+                        voices: crate::talk::VOICES
+                            .iter()
+                            .filter(|_| cpu_ok)
+                            .map(|v| (v, if me { 93 } else { 0 }))
+                            .collect(),
                         server_ok: on,
                         names: if owner {
                             vec!["DJ".to_string(), "Lowski *x*".repeat(3)]
@@ -844,6 +955,8 @@ fn voice_card_is_valid() {
                         },
                         in_call: me,
                         model: &crate::speech::MODELS[usize::from(me)],
+                        automatic: owner,
+                        resting: on && !me,
                         typical_ms: on.then_some(if me { 2400 } else { 380 }),
                     };
                     assert_valid(voice_card(&icons, &view));
@@ -851,4 +964,79 @@ fn voice_card_is_valid() {
             }
         }
     }
+}
+
+/// The panel for the README's GIF, as Discord gets it, moment by moment, with
+/// its artwork. The songs, covers and people are made up. Run by
+/// `scripts/readme-gif/make.mjs`, which puts the covers in LOSKI_README_OUT
+/// and draws the cards this leaves there.
+#[test]
+#[ignore = "draws the README's GIF"]
+fn readme_panel() {
+    let Ok(dir) = std::env::var("LOSKI_README_OUT") else {
+        return;
+    };
+    let song = |n: u8, title: &str, artist: &str, album: &str, year, secs: u32| {
+        Arc::new(TrackInfo {
+            title: title.into(),
+            artists: vec![artist.into()],
+            album: album.into(),
+            duration_ms: secs * 1000,
+            cover_url: None,
+            cover_thumb_url: Some(format!("cover-{n}.png")),
+            explicit: false,
+            year: Some(year),
+            from: Some("the playlist **Late drives**".into()),
+            ..(*track(n, false)).clone()
+        })
+    };
+    let songs = [
+        song(1, "Paper Lanterns", "Nora Vale", "Low Tide", 2024, 208),
+        song(2, "Slow Satellite", "The Arcway", "Orbits", 2023, 242),
+        song(3, "Night Ferry", "Nora Vale", "Low Tide", 2024, 191),
+        song(4, "Concrete Garden", "Ilse & Rowan", "Rooftops", 2022, 225),
+    ];
+    let genres = ["Indie pop", "Dream pop"];
+    let icons = Icons::numbered();
+    let shown: Vec<_> = genres
+        .iter()
+        .enumerate()
+        .map(|(i, genre)| {
+            let now = &songs[i];
+            let cover = image::open(format!("{dir}/cover-{}.png", i + 1)).unwrap();
+            let cover = cover.to_rgb8();
+            let text = crate::banner::BannerText {
+                genre: Some((*genre).into()),
+                ..crate::banner::BannerText::from(&**now)
+            };
+            let banner = crate::banner::render(&cover, &text, crate::banner::Style::Glass);
+            let file = format!("banner-{}.jpg", i + 1);
+            std::fs::write(format!("{dir}/{file}"), banner.unwrap()).unwrap();
+            let accent = crate::color::dominant_of(&cover);
+            let card = |secs: u32, liked: bool| {
+                let snap = Snapshot {
+                    track: Some(now.clone()),
+                    position_ms: secs * 1000,
+                    up_next: songs[i + 1..].to_vec(),
+                    upcoming: 23 - i,
+                    upcoming_ms: 5_280_000 - i as u64 * 242_000,
+                    filter: crate::dsp::Filter::Off,
+                    sleep: None,
+                    ..snapshot(Status::Playing, false, Repeat::Off, false)
+                };
+                let room = super::friends::RoomView {
+                    listeners: vec!["Alex".into(), "Maya".into(), "Sam".into()],
+                    liked_by: if liked { vec!["Maya".into()] } else { vec![] },
+                    ..Default::default()
+                };
+                panel::now_playing_card(&icons, accent, &snap, Some(&file), looks()[0], &room)
+            };
+            // The panel moves every ten seconds.
+            let cards = |liked| -> Vec<_> { (0..12).map(|n| card(n * 10, liked)).collect() };
+            serde_json::json!({ "plain": cards(false), "liked": cards(true) })
+        })
+        .collect();
+    let names: Vec<_> = super::icons::Icon::ALL.iter().map(|i| i.name()).collect();
+    let all = serde_json::json!({ "icons": names, "songs": shown });
+    std::fs::write(format!("{dir}/cards.json"), all.to_string()).unwrap();
 }

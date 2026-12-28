@@ -14,6 +14,7 @@ use super::{
     updates, voice,
 };
 use crate::{
+    clock,
     engine::{Health, Status},
     util::{escape_md, fmt_duration_words, truncate},
 };
@@ -39,6 +40,8 @@ pub struct Report {
     pub device_name: String,
     /// A newer Loski release, if GitHub has one.
     pub newer: Option<String>,
+    /// How far off this computer's clock runs, when it does.
+    pub clock_off: Option<f64>,
 }
 
 pub enum Spotify {
@@ -124,6 +127,7 @@ async fn gather(app: &App) -> Report {
         timezone: app.timezone().name().to_string(),
         device_name: app.name(),
         newer: updates::newer_release(app).map(|r| r.version().to_string()),
+        clock_off: clock::off_by(),
     }
 }
 
@@ -292,6 +296,13 @@ pub fn status_card(icons: &Icons, report: &Report) -> Component {
             ));
         }
         audio.push("Spotify 320 kbps · 44.1 kHz stereo".to_string());
+    }
+    if let Some(off) = report.clock_off {
+        healthy = false;
+        audio.push(format!(
+            "{BAD} This computer's clock runs {}, so the music speeds up and slows down",
+            clock::in_words(off)
+        ));
     }
 
     let mut system = format!(

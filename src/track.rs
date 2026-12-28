@@ -2,6 +2,9 @@ use std::sync::Arc;
 
 use librespot_core::{SpotifyId, SpotifyUri};
 
+/// Where songs 24/7 picks by itself come from.
+pub const KEEPING_GOING: &str = "the 24/7 radio";
+
 #[derive(Debug, Clone)]
 pub struct TrackInfo {
     pub id: SpotifyId,
@@ -26,6 +29,11 @@ pub struct TrackInfo {
 impl TrackInfo {
     pub fn uri(&self) -> SpotifyUri {
         SpotifyUri::Track { id: self.id }
+    }
+
+    /// Nobody asked for this song: 24/7 picked it to keep the music going.
+    pub fn is_filler(&self) -> bool {
+        self.from.as_deref() == Some(KEEPING_GOING)
     }
 
     pub fn base62(&self) -> String {

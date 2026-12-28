@@ -1,0 +1,91 @@
+# The release button: Actions → Release → Run workflow, on main.
+#
+# It releases the version that's in Cargo.toml on main, so a release is:
+# raise the version in Cargo.toml (and Cargo.lock), write its section in
+# CHANGELOG.md, push that to main, then press the button. It checks all
+# three agree, puts the vX.Y.Z tag on main's newest commit and starts Checks
+# for that tag, which tests it, publishes the images and then creates the
+# GitHub release. No git commands needed.
+#
+# If a release failed halfway, pressing the button again tries that version
+# again, as long as main hasn't moved on since.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write # to put the tag on main
+  actions: write # to start Checks for the tag
+
+concurrency: release
+
+jobs:
+  tag:
+    name: Tag and start the release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run Release on main (the branch picker above the Run workflow button)."
+          exit 1
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # the tags too
+
+      - name: The version in Cargo.toml
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          locked=$(grep -A1 '^name = "loski"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          if [ -z "$version" ]; then
+            echo "::error::Couldn't read the version from Cargo.toml."
+            exit 1
+          fi
+          if [ "$locked" != "$version" ]; then
+            echo "::error::Cargo.toml says $version but Cargo.lock says $locked: build Loski once (or run cargo update -p loski) and push Cargo.lock."
+            exit 1
+          fi
+          if ! grep -Eq "^## ${version//./\\.}( |$)" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no \"## $version\" section yet. Loski's update DM shows that section, so write it first."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
+            if [ "$(git rev-list -n 1 "$TAG")" != "$GITHUB_SHA" ]; then
+              echo "::error::$TAG is already on an older commit. For a new release, raise the version in Cargo.toml and add its CHANGELOG.md section."
+              exit 1
+            fi
+            if gh release view "$TAG" > /dev/null 2>&1; then
+              echo "::error::$TAG is already released. For a new release, raise the version in Cargo.toml and add its CHANGELOG.md section."
+              exit 1
+            fi
+            echo "$TAG is already on this commit without a release: trying it again."
+          else
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/$TAG"
+          fi
+
+      # A tag pushed from a workflow doesn't start other workflows by itself,
+      # so Checks is started for it here.
+      - name: Start Checks for the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh workflow run checks.yml --ref "$TAG"
+          {
+            echo "## Releasing $TAG"
+            echo
+            echo "Checks is now testing $TAG, publishing its images and then creating the release."
+            echo "Follow it under [Actions → Checks]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/checks.yml)."
+          } >> "$GITHUB_STEP_SUMMARY"
