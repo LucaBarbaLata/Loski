@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 # Discord
 twilight-gateway = { version = "0.17.1", default-features = false, features = ["rustls-webpki-roots", "twilight-http", "zstd"] }
-twilight-http = { version = "0.17.1", default-features = false, features = ["rustls-webpki-roots", "decompression"] }
+twilight-http = { version = "0.18.0", default-features = false, features = ["rustls-webpki-roots", "decompression"] }
 twilight-model = "0.17.1"
 twilight-cache-inmemory = "0.17.1"
 twilight-interactions = "0.17.1"
