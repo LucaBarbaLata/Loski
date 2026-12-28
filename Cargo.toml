@@ -22,7 +22,7 @@ whisper-rs = "0.16"
 # to run it, downloaded with the voice (see src/talk/kokoro.rs).
 loqui-g2p = "0.4"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
-symphonia-core = "0.5"
+symphonia-core = "0.6"
 # songbird decodes our raw f32 stream with symphonia's PCM codec, which is
 # only compiled in when this feature is enabled somewhere in the build.
 symphonia = { version = "0.5", default-features = false, features = ["pcm"] }
