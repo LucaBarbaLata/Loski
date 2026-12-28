@@ -14,7 +14,7 @@ twilight-http = { version = "0.17.1", default-features = false, features = ["rus
 twilight-model = "0.17.1"
 twilight-cache-inmemory = "0.17.1"
 twilight-interactions = "0.17.1"
-twilight-util = { version = "0.17.0", features = ["builder"] }
+twilight-util = { version = "0.18.0", features = ["builder"] }
 songbird = { version = "0.6.1", default-features = false, features = ["driver", "gateway", "receive", "rustls", "twilight", "tungstenite"] }
 # Speech to text for voice commands, on this computer (see src/speech.rs).
 whisper-rs = "0.16"
